@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Buildozer APK build for XPT Wi-Fi Suite (runs inside WSL Debian)
+set -u
+cd ~/xpt
+source ~/.xptbuildenv/bin/activate
+
+( yes | buildozer -v android debug > build.log 2>&1 ) &
+BPID=$!
+
+for i in $(seq 1 60); do
+  sleep 30
+  if ! kill -0 "$BPID" 2>/dev/null; then
+    echo "=== buildozer exited at minute $((i/2))"
+    break
+  fi
+  RSS=$(ps -o rss= -p "$BPID" 2>/dev/null || echo 0)
+  LAST=$(tail -1 build.log | sed $'s/\x1b\[[0-9;]*m//g' | cut -c1-90)
+  echo "t+$((i*30))s rss=${RSS}KB last: ${LAST}"
+done
+
+wait "$BPID"
+echo "buildozer exit code: $?"
+ls -la bin/ 2>/dev/null
