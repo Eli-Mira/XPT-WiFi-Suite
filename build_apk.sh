@@ -8,6 +8,10 @@ BUILD_DIR="$HOME/xpt"
 mkdir -p "$BUILD_DIR"
 cp "$REPO_ROOT/main.py" "$REPO_ROOT/xpt_wifi_suite.py" \
    "$REPO_ROOT/buildozer.spec" "$BUILD_DIR"/
+rm -rf "$BUILD_DIR/android_src"
+if [ -d "$REPO_ROOT/android_src" ]; then
+  cp -r "$REPO_ROOT/android_src" "$BUILD_DIR/"
+fi
 cd "$BUILD_DIR"
 source ~/.xptbuildenv/bin/activate
 

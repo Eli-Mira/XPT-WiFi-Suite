@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import ast
 import pathlib
-import sys
 import types
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -36,7 +36,6 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(fn(2437), "6")
         self.assertEqual(fn(2472), "13")
         self.assertEqual(fn(2484), "14")
-        # Windows WLAN API reports kHz
         self.assertEqual(fn(2412000), "1")
         self.assertEqual(fn(5180000), "36")
         self.assertEqual(fn(5745), "149")
@@ -64,6 +63,30 @@ class EngineTests(unittest.TestCase):
 
     def test_decode_qr_missing_file_does_not_crash(self) -> None:
         self.assertIsNone(self.engine.decode_qr(str(REPO_ROOT / "__does_not_exist__.png")))
+
+    def test_run_permission_error_wrapped_as_engine_error(self) -> None:
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=PermissionError("SELinux denied")):
+            with self.assertRaises(self.mod.EngineError):
+                self.engine._run(["/system/bin/su", "-c", "id"])
+
+    def test_newest_screenshot_handles_permission_error(self) -> None:
+        with mock.patch.object(self.engine, "_screenshot_dirs", return_value=["/fake/dir"]):
+            with mock.patch.object(self.mod.os.path, "isdir", return_value=True):
+                with mock.patch.object(self.mod.os, "listdir", side_effect=PermissionError("denied")):
+                    with self.assertRaises(self.mod.EngineError) as ctx:
+                        self.engine.newest_screenshot()
+                    self.assertIn("permission denied", str(ctx.exception).lower())
+
+    def test_decode_latest_screenshot_reports_permission_status(self) -> None:
+        with mock.patch.object(self.engine, "_android_qr_ok", return_value=False):
+            with mock.patch.object(
+                self.engine,
+                "newest_screenshot",
+                side_effect=self.mod.EngineError("Storage/Photos permission denied."),
+            ):
+                res = self.engine.decode_latest_screenshot()
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["status"], "permission")
 
     def test_parse_wifi_config_store(self) -> None:
         xml = """

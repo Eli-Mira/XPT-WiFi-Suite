@@ -23,36 +23,36 @@ This guide covers installation on **Windows 10/11**, **Linux**, **macOS**, and *
 ### Windows (prebuilt portable executable `.zip`)
 
 ```powershell
-gh release download v1.1.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-v1.1.0-Windows-x64.zip" -D . --clobber
+gh release download v1.2.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-v1.2.0-Windows-x64.zip" -D . --clobber
 ```
 
 Extract and run the compiled executable (no Python required):
 
 ```powershell
-Expand-Archive -Path .\XPT-WiFi-Suite-v1.1.0-Windows-x64.zip -DestinationPath . -Force
+Expand-Archive -Path .\XPT-WiFi-Suite-v1.2.0-Windows-x64.zip -DestinationPath . -Force
 .\XPT-WiFi-Suite\XPT-WiFi-Suite.exe
 ```
 
 ### Android (APK)
 
 ```powershell
-gh release download v1.1.0 --repo Eli-Mira/XPT-WiFi-Suite -p "xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk" -D . --clobber
+gh release download v1.2.0 --repo Eli-Mira/XPT-WiFi-Suite -p "xptwifi-1.2.0-arm64-v8a_armeabi-v7a-debug.apk" -D . --clobber
 ```
 
 Install to a connected device:
 
 ```powershell
-adb install -r .\xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk
+adb install -r .\xptwifi-1.2.0-arm64-v8a_armeabi-v7a-debug.apk
 ```
 
 ### Direct download URLs (`curl` / browser)
 
 ```powershell
 # Windows portable executable zip
-curl -L "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/download/v1.1.0/XPT-WiFi-Suite-v1.1.0-Windows-x64.zip" -o XPT-WiFi-Suite-v1.1.0-Windows-x64.zip
+curl -L "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/download/v1.2.0/XPT-WiFi-Suite-v1.2.0-Windows-x64.zip" -o XPT-WiFi-Suite-v1.2.0-Windows-x64.zip
 
 # Android APK
-curl -L "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/download/v1.1.0/xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk" -o xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk
+curl -L "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/download/v1.2.0/xptwifi-1.2.0-arm64-v8a_armeabi-v7a-debug.apk" -o xptwifi-1.2.0-arm64-v8a_armeabi-v7a-debug.apk
 ```
 
 ---
@@ -94,7 +94,7 @@ pip install opencv-python
 
 ### Option A: Prebuilt Portable Executable ZIP (recommended for end users)
 
-1. Download `XPT-WiFi-Suite-v1.1.0-Windows-x64.zip` from the [Releases page](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v1.1.0), or use the one-line `gh` / `curl` command above.
+1. Download `XPT-WiFi-Suite-v1.2.0-Windows-x64.zip` from the [Releases page](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v1.2.0), or use the one-line `gh` / `curl` command above.
 2. Right-click the ZIP → **Extract All...** → choose a destination folder.
 3. Open the extracted `XPT-WiFi-Suite` folder and double-click **`XPT-WiFi-Suite.exe`**.
    - The executable bundles Python, Kivy, SDL2/GLEW, and OpenCV QR decoding, and embeds a UAC manifest so saved-key extraction works out of the box.
@@ -203,7 +203,7 @@ python xpt_wifi_suite.py
 
 ### Option A: Install prebuilt APK
 
-1. Download the latest `xptwifi-*.apk` from the [Releases page](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v1.1.0), or use the one-line `gh` command above.
+1. Download the latest `xptwifi-*.apk` from the [Releases page](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v1.2.0), or use the one-line `gh` command above.
 2. Transfer it to your Android device and install it.
    - You may need to allow installs from unknown sources for your browser/file manager.
 3. Launch **XPT Wi-Fi Suite**.
@@ -275,15 +275,17 @@ package.name = xptwifi
 package.domain = org.xpt
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
-version = 1.1.0
+version = 1.2.0
 requirements = python3,kivy,pyjnius
 orientation = portrait
 fullscreen = 0
-android.permissions = ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,ACCESS_WIFI_STATE,CHANGE_WIFI_STATE,ACCESS_NETWORK_STATE,READ_MEDIA_IMAGES
+android.permissions = ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,ACCESS_WIFI_STATE,CHANGE_WIFI_STATE,ACCESS_NETWORK_STATE,NEARBY_WIFI_DEVICES,READ_MEDIA_IMAGES,READ_EXTERNAL_STORAGE
 android.api = 33
 android.minapi = 24
 android.archs = arm64-v8a,armeabi-v7a
 android.allow_backup = True
+android.gradle_dependencies = com.google.zxing:core:3.5.3
+android.add_src = android_src
 
 [buildozer]
 log_level = 2

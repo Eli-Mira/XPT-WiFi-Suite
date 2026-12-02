@@ -12,7 +12,7 @@ XPT Wi-Fi Suite is a cross-platform Wi-Fi intelligence tool with a shared Kivy U
 
 - **Windows 10/11** — native WLAN API scanning and saved-profile credential extraction.
 - **Linux / macOS** — scan via platform tools (`nmcli`, `airport`).
-- **Android APK** — native scan via `pyjnius` / `WifiManager.getScanResults()`, plus optional `ROOT DEVICE` access trigger (`su`/`Magisk`) for saved credentials.
+- **Android APK** — native scan via `pyjnius` / `WifiManager.getScanResults()`, bundled offline ZXing + MediaStore QR screenshot decoder, plus optional `ROOT DEVICE` access trigger (`su`/`Magisk`) for saved credentials.
 - **Android (Termux script mode)** — scan via `termux-wifi-scaninfo`, `cmd wifi` (Shizuku), or `iwlist` fallbacks.
 
 ## One-line downloads
@@ -20,38 +20,38 @@ XPT Wi-Fi Suite is a cross-platform Wi-Fi intelligence tool with a shared Kivy U
 ### Windows (prebuilt portable executable `.zip`)
 
 ```powershell
-gh release download v1.1.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-v1.1.0-Windows-x64.zip" -D . --clobber
+gh release download v1.2.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-v1.2.0-Windows-x64.zip" -D . --clobber
 ```
 
 Or via direct URL (PowerShell):
 
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/download/v1.1.0/XPT-WiFi-Suite-v1.1.0-Windows-x64.zip" -OutFile "XPT-WiFi-Suite-v1.1.0-Windows-x64.zip"
+Invoke-WebRequest -Uri "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/download/v1.2.0/XPT-WiFi-Suite-v1.2.0-Windows-x64.zip" -OutFile "XPT-WiFi-Suite-v1.2.0-Windows-x64.zip"
 ```
 
 After downloading, extract and launch the compiled executable (no Python installation required):
 
 ```powershell
-Expand-Archive -Path .\XPT-WiFi-Suite-v1.1.0-Windows-x64.zip -DestinationPath . -Force
+Expand-Archive -Path .\XPT-WiFi-Suite-v1.2.0-Windows-x64.zip -DestinationPath . -Force
 .\XPT-WiFi-Suite\XPT-WiFi-Suite.exe
 ```
 
 ### Android (APK)
 
 ```powershell
-gh release download v1.1.0 --repo Eli-Mira/XPT-WiFi-Suite -p "xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk" -D . --clobber
+gh release download v1.2.0 --repo Eli-Mira/XPT-WiFi-Suite -p "xptwifi-1.2.0-arm64-v8a_armeabi-v7a-debug.apk" -D . --clobber
 ```
 
 Or via direct URL (PowerShell):
 
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/download/v1.1.0/xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk" -OutFile "xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk"
+Invoke-WebRequest -Uri "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/download/v1.2.0/xptwifi-1.2.0-arm64-v8a_armeabi-v7a-debug.apk" -OutFile "xptwifi-1.2.0-arm64-v8a_armeabi-v7a-debug.apk"
 ```
 
 Install on a connected device with ADB:
 
 ```powershell
-adb install -r .\xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk
+adb install -r .\xptwifi-1.2.0-arm64-v8a_armeabi-v7a-debug.apk
 ```
 
 ## Features
@@ -79,8 +79,8 @@ adb install -r .\xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk
 **Option A — prebuilt portable executable:**
 
 ```powershell
-gh release download v1.1.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-v1.1.0-Windows-x64.zip" -D . --clobber
-Expand-Archive -Path .\XPT-WiFi-Suite-v1.1.0-Windows-x64.zip -DestinationPath . -Force
+gh release download v1.2.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-v1.2.0-Windows-x64.zip" -D . --clobber
+Expand-Archive -Path .\XPT-WiFi-Suite-v1.2.0-Windows-x64.zip -DestinationPath . -Force
 .\XPT-WiFi-Suite\XPT-WiFi-Suite.exe
 ```
 
@@ -122,7 +122,7 @@ python xpt_wifi_suite.py
 
 ### Android
 
-- **APK:** download the prebuilt APK from [Releases](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v1.1.0) or use the one-liner above. Grant location/Wi-Fi permissions on first launch; grant Photos/Media on Android 13+ for screenshot QR decoding.
+- **APK:** download the prebuilt APK from [Releases](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v1.2.0) or use the one-liner above. Grant location/Wi-Fi permissions on first launch; grant Photos/Media on Android 13+ (or Storage on Android 7–12) for built-in offline ZXing QR screenshot decoding.
 - **Termux script mode:** install Termux + Termux:API, then run `python main.py` from the repo. See [INSTALL.md](INSTALL.md#option-c-run-as-termux-script).
 
 ## Building

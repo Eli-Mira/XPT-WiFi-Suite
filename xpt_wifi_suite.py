@@ -389,20 +389,29 @@ class WiFiEngine:
             raise EngineError("Missing binary: %s" % cmd[0]) from exc
         except subprocess.TimeoutExpired as exc:
             raise EngineError("Timed out after %ds: %s" % (timeout, cmd[0])) from exc
+        except OSError as exc:
+            raise EngineError("Cannot run %s: %s" % (cmd[0], exc)) from exc
         return proc.returncode, self._decode((proc.stdout or b"") + (proc.stderr or b""))
 
     # -- privilege -----------------------------------------------------------
     def _root_binary(self) -> str | None:
         for binary in ROOT_BINARIES:
-            if shutil.which(binary):
-                return binary
+            try:
+                found = shutil.which(binary)
+            except OSError:
+                found = None
+            if found:
+                return found
         for path in ("/system/xbin/su", "/system/bin/su", "/sbin/su",
                      "/system/bin/magisk", "/sbin/magisk"):
-            if os.path.exists(path):
-                return path
+            try:
+                if os.path.exists(path):
+                    return path
+            except OSError:
+                continue
         return None
 
-    def has_root(self) -> bool:
+    def has_root(self, timeout: int = 5) -> bool:
         if self._root_cache is not None:
             return self._root_cache
         binary = self._root_binary()
@@ -410,9 +419,9 @@ class WiFiEngine:
             self._root_cache = False
             return False
         try:
-            code, out = self._run([binary, "-c", "id"], timeout=CRED_TIMEOUT)
+            code, out = self._run([binary, "-c", "id"], timeout=timeout)
             self._root_cache = code == 0 and "uid=0" in out
-        except EngineError:
+        except Exception:  # noqa: BLE001
             self._root_cache = False
         return self._root_cache
 
@@ -525,19 +534,33 @@ class WiFiEngine:
                          "WLAN AutoConfig service must be running"))
             rows.append(("adapter", bool(self._wireless_interfaces()),
                          "No wireless adapter detected"))
+            rows.append(("qr decoder", self.qr_decoder_available(),
+                         "QR decoder unavailable"))
             rows.append(("elevated", self.is_admin(),
                          "Needed for plaintext keys - UAC prompt will appear"))
         elif IS_ANDROID:
-            rows.append(("native wifi", self._jnius_ok(),
-                         "pyjnius unavailable - install it for APK builds"))
-            rows.append(("termux-api", bool(shutil.which("termux-wifi-scaninfo")),
-                         "pkg install termux-api (script mode only)"))
-            rows.append(("location", self.location_enabled(),
-                         "Enable Location and grant permission"))
-            rows.append(("root (optional)", self.has_root(), "Unlocks bulk keys"))
+            if self._jnius_ok():
+                rows.append(("native wifi", True, ""))
+                rows.append(("location", self.location_enabled(),
+                             "Enable Location and grant permission"))
+                rows.append(("qr decoder", self.qr_decoder_available(),
+                             "Bundled ZXing QR decoder"))
+                rows.append(("root (optional)", self.has_root(),
+                             "Unlocks bulk keys"))
+            else:
+                rows.append(("termux-api", bool(shutil.which("termux-wifi-scaninfo")),
+                             "pkg install termux-api (script mode only)"))
+                rows.append(("location", self.location_enabled(),
+                             "Enable Location and grant permission"))
+                rows.append(("qr decoder", self.qr_decoder_available(),
+                             "Install opencv-python or pyzbar"))
+                rows.append(("root (optional)", self.has_root(),
+                             "Unlocks bulk keys"))
         else:
             rows.append(("nmcli", bool(shutil.which("nmcli")),
                          "Install NetworkManager"))
+            rows.append(("qr decoder", self.qr_decoder_available(),
+                         "Install opencv-python or pyzbar"))
         return rows
 
     @staticmethod
@@ -547,7 +570,44 @@ class WiFiEngine:
         try:
             import jnius  # noqa: F401,PLC0415
             return True
-        except ImportError:
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _jnius_detach() -> None:
+        if not IS_ANDROID:
+            return
+        try:
+            import jnius  # noqa: PLC0415
+            jnius.detach()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @classmethod
+    def _android_qr_ok(cls) -> bool:
+        if not cls._jnius_ok():
+            return False
+        try:
+            from jnius import autoclass  # noqa: PLC0415
+            decoder = autoclass("org.xpt.QrDecoder")
+            return bool(decoder.isAvailable())
+        except Exception:  # noqa: BLE001
+            return False
+
+    @classmethod
+    def qr_decoder_available(cls) -> bool:
+        if cls._android_qr_ok():
+            return True
+        try:
+            import cv2  # noqa: F401,PLC0415
+            return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from PIL import Image  # noqa: F401,PLC0415
+            from pyzbar.pyzbar import decode  # noqa: F401,PLC0415
+            return True
+        except Exception:  # noqa: BLE001
             return False
 
     @staticmethod
@@ -563,7 +623,10 @@ class WiFiEngine:
     def _wireless_interfaces(self) -> list[str]:
         if not IS_WINDOWS:
             return []
-        code, out = self._run(["netsh", "wlan", "show", "interfaces"], timeout=10)
+        try:
+            code, out = self._run(["netsh", "wlan", "show", "interfaces"], timeout=10)
+        except EngineError:
+            return []
         if code != 0:
             return []
         return re.findall(r"^\s*Name\s*:\s*(.+)$", out, re.MULTILINE)
@@ -575,9 +638,21 @@ class WiFiEngine:
             try:
                 from jnius import autoclass  # noqa: PLC0415
                 activity = autoclass("org.kivy.android.PythonActivity").mActivity
+                if activity is None:
+                    return False
                 context = autoclass("android.content.Context")
-                manager = activity.getSystemService(context.LOCATION_SERVICE)
-                return bool(manager.isLocationEnabled())
+                app_ctx = activity.getApplicationContext() or activity
+                manager = app_ctx.getSystemService(context.LOCATION_SERVICE)
+                if manager is None:
+                    return False
+                try:
+                    return bool(manager.isLocationEnabled())
+                except Exception:  # noqa: BLE001
+                    loc_cls = autoclass("android.location.LocationManager")
+                    return bool(
+                        manager.isProviderEnabled(loc_cls.GPS_PROVIDER)
+                        or manager.isProviderEnabled(loc_cls.NETWORK_PROVIDER)
+                    )
             except Exception:  # noqa: BLE001
                 pass
         if shutil.which("termux-location"):
@@ -590,19 +665,30 @@ class WiFiEngine:
         return False
 
     def request_permissions(self) -> None:
-        """Ask Android for the runtime permissions the scan needs."""
+        """Ask Android for the runtime permissions scan and QR decode need."""
         if not IS_ANDROID:
             return
         try:
             from android.permissions import (  # noqa: PLC0415
                 Permission, request_permissions,
             )
+            sdk_int = 33
+            try:
+                from jnius import autoclass  # noqa: PLC0415
+                sdk_int = int(autoclass("android.os.Build$VERSION").SDK_INT)
+            except Exception:  # noqa: BLE001
+                pass
             perms = [
                 Permission.ACCESS_FINE_LOCATION,
                 Permission.ACCESS_COARSE_LOCATION,
             ]
-            if hasattr(Permission, "READ_MEDIA_IMAGES"):
-                perms.append(Permission.READ_MEDIA_IMAGES)
+            if sdk_int >= 33:
+                perms.append("android.permission.NEARBY_WIFI_DEVICES")
+                perms.append(getattr(Permission, "READ_MEDIA_IMAGES",
+                                     "android.permission.READ_MEDIA_IMAGES"))
+            else:
+                perms.append(getattr(Permission, "READ_EXTERNAL_STORAGE",
+                                     "android.permission.READ_EXTERNAL_STORAGE"))
             request_permissions(perms)
         except Exception:  # noqa: BLE001
             pass
@@ -614,16 +700,22 @@ class WiFiEngine:
             try:
                 from jnius import autoclass, cast  # noqa: PLC0415
                 activity = autoclass("org.kivy.android.PythonActivity").mActivity
-                intent = autoclass("android.content.Intent")
-                settings = autoclass("android.provider.Settings")
-                action = cast("java.lang.String",
-                              settings.ACTION_LOCATION_SOURCE_SETTINGS)
-                activity.startActivity(intent(action))
-                return
+                if activity is not None:
+                    intent_cls = autoclass("android.content.Intent")
+                    settings = autoclass("android.provider.Settings")
+                    action = cast("java.lang.String",
+                                  settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                    intent = intent_cls(action)
+                    intent.addFlags(intent_cls.FLAG_ACTIVITY_NEW_TASK)
+                    activity.startActivity(intent)
+                    return
             except Exception:  # noqa: BLE001
                 pass
-        self._run(["am", "start", "-a",
-                   "android.settings.LOCATION_SOURCE_SETTINGS"], timeout=10)
+        try:
+            self._run(["am", "start", "-a",
+                       "android.settings.LOCATION_SOURCE_SETTINGS"], timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- discovery -----------------------------------------------------------
     def scan(self) -> list[dict[str, Any]]:
@@ -714,31 +806,68 @@ class WiFiEngine:
 
     def _scan_android_native(self) -> list[dict[str, Any]]:
         """WifiManager.getScanResults via pyjnius (Kivy APK path)."""
+        rows: list[dict[str, Any]] = []
         try:
             from jnius import autoclass, cast  # noqa: PLC0415
             activity = autoclass("org.kivy.android.PythonActivity").mActivity
+            if activity is None:
+                raise EngineError("Android activity unavailable; retry shortly.")
             context = autoclass("android.content.Context")
-            manager = cast(
-                "android.net.wifi.WifiManager",
-                activity.getSystemService(context.WIFI_SERVICE),
-            )
+            app_ctx = activity.getApplicationContext() or activity
+            raw_mgr = app_ctx.getSystemService(context.WIFI_SERVICE)
+            if raw_mgr is None:
+                raise EngineError("Wi-Fi service unavailable on this device.")
+            manager = cast("android.net.wifi.WifiManager", raw_mgr)
+            try:
+                if hasattr(manager, "isWifiEnabled") and not manager.isWifiEnabled():
+                    raise EngineError("Wi-Fi is turned off. Enable Wi-Fi and retry.")
+            except EngineError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                manager.startScan()
+            except Exception:  # noqa: BLE001
+                pass
             results = manager.getScanResults()
+            if results is None:
+                raise EngineError(
+                    "WifiManager returned no scan list. Grant Location permission "
+                    "and turn on Location services."
+                )
+            count = int(results.size())
+            for index in range(count):
+                result = results.get(index)
+                if result is None:
+                    continue
+                try:
+                    level = int(result.level)
+                except (TypeError, ValueError):
+                    level = -100
+                try:
+                    freq = int(result.frequency)
+                except (TypeError, ValueError):
+                    freq = 0
+                raw_ssid = getattr(result, "SSID", "") or ""
+                raw_bssid = getattr(result, "BSSID", "") or ""
+                raw_caps = getattr(result, "capabilities", "") or ""
+                rows.append({
+                    "ssid": str(raw_ssid) or "<hidden>",
+                    "bssid": str(raw_bssid).lower(),
+                    "signal": max(0, min(100, 2 * (level + 100))),
+                    "security": self._classify(str(raw_caps)),
+                    "channel": _freq_to_channel(freq) or (str(freq) if freq else ""),
+                })
+        except EngineError:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise EngineError("WifiManager scan failed: %s" % exc) from exc
 
-        rows = []
-        for index in range(results.size()):
-            result = results.get(index)
-            level = int(result.level)
-            rows.append({
-                "ssid": result.SSID or "<hidden>",
-                "bssid": (result.BSSID or "").lower(),
-                "signal": max(0, min(100, 2 * (level + 100))),
-                "security": self._classify(str(result.capabilities)),
-                "channel": _freq_to_channel(int(result.frequency)) or str(result.frequency),
-            })
         if not rows:
-            raise EngineError("WifiManager returned 0 results (Location off?)")
+            raise EngineError(
+                "WifiManager returned 0 networks. Ensure Wi-Fi and Location are "
+                "turned ON and Location permission is granted."
+            )
         return rows
 
     def _parse_termux(self, out: str) -> list[dict[str, Any]]:
@@ -978,12 +1107,32 @@ class WiFiEngine:
         return results
 
     # -- QR recovery ---------------------------------------------------------
+    def _screenshot_dirs(self) -> list[str]:
+        dirs = list(SCREENSHOT_DIRS)
+        if not IS_ANDROID:
+            home = os.path.expanduser("~")
+            dirs.extend([
+                os.path.join(home, "Pictures", "Screenshots"),
+                os.path.join(home, "OneDrive", "Pictures", "Screenshots"),
+                os.path.join(home, "Pictures"),
+                os.path.join(home, "Desktop"),
+            ])
+        return dirs
+
     def newest_screenshot(self) -> str:
-        candidates = []
-        for folder in SCREENSHOT_DIRS:
-            if not os.path.isdir(folder):
+        candidates: list[tuple[float, str]] = []
+        had_perm_error = False
+        for folder in self._screenshot_dirs():
+            try:
+                if not os.path.isdir(folder):
+                    continue
+                names = os.listdir(folder)
+            except PermissionError:
+                had_perm_error = True
                 continue
-            for name in os.listdir(folder):
+            except OSError:
+                continue
+            for name in names:
                 if name.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
                     full = os.path.join(folder, name)
                     try:
@@ -991,24 +1140,124 @@ class WiFiEngine:
                     except OSError:
                         continue
         if not candidates:
+            if had_perm_error:
+                raise EngineError(
+                    "Storage/Photos permission denied. Grant Photos & Media "
+                    "permission in Android Settings and retry."
+                )
             raise EngineError(
                 "No screenshot found. Share the network in Settings, screenshot "
                 "the QR (Power + Volume Down), then retry."
             )
         return max(candidates)[1]
 
-    @staticmethod
-    def decode_qr(path: str) -> str | None:
+    @classmethod
+    def decode_qr(cls, path: str) -> str | None:
+        if not path:
+            return None
+        if cls._android_qr_ok():
+            try:
+                from jnius import autoclass  # noqa: PLC0415
+                res = autoclass("org.xpt.QrDecoder").decodeFile(path)
+                if res:
+                    return str(res)
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            import cv2  # noqa: PLC0415 - optional
-        except ImportError:
-            return None
-        image = cv2.imread(path)
-        if image is None:
-            return None
-        detector = cv2.QRCodeDetector()
-        data, _, _ = detector.detectAndDecode(image)
-        return data or None
+            import cv2  # noqa: PLC0415 - bundled in desktop build
+            image = cv2.imread(path)
+            if image is not None:
+                detector = cv2.QRCodeDetector()
+                data, _, _ = detector.detectAndDecode(image)
+                if data:
+                    return str(data)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from PIL import Image  # noqa: PLC0415
+            from pyzbar.pyzbar import decode as zbar_decode  # noqa: PLC0415
+            with Image.open(path) as img:
+                for item in zbar_decode(img):
+                    if item.data:
+                        return item.data.decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def decode_latest_screenshot(self) -> dict[str, Any]:
+        """Find and decode the latest screenshot QR code without external installs."""
+        payload: str | None = None
+        if self._android_qr_ok():
+            try:
+                from jnius import autoclass  # noqa: PLC0415
+                activity = autoclass("org.kivy.android.PythonActivity").mActivity
+                if activity is not None:
+                    app_ctx = activity.getApplicationContext() or activity
+                    res = autoclass("org.xpt.QrDecoder").decodeNewestScreenshot(app_ctx)
+                    text = str(res) if res is not None else ""
+                    if text.startswith("OK:"):
+                        payload = text[3:]
+                    elif text.startswith("ERR_PERM:"):
+                        return {
+                            "ok": False,
+                            "status": "permission",
+                            "message": text[len("ERR_PERM:"):],
+                        }
+                    elif text == "NO_QR":
+                        return {
+                            "ok": False,
+                            "status": "no_qr",
+                            "message": (
+                                "Checked your latest screenshots with the built-in QR "
+                                "decoder, but no readable QR code was found. Make sure "
+                                "the Wi-Fi Share QR is clearly visible and retry."
+                            ),
+                        }
+                    elif text == "NO_IMAGES":
+                        # Fall through to filesystem check before reporting no screenshot
+                        pass
+            except Exception:  # noqa: BLE001
+                pass
+
+        if payload is None:
+            try:
+                path = self.newest_screenshot()
+            except EngineError as exc:
+                msg = str(exc)
+                status = "permission" if "permission denied" in msg.lower() else "no_screenshot"
+                return {"ok": False, "status": status, "message": msg}
+            payload = self.decode_qr(path)
+            if not payload:
+                if not self.qr_decoder_available():
+                    return {
+                        "ok": False,
+                        "status": "no_decoder",
+                        "message": (
+                            "No QR decoder backend is available in this runtime. "
+                            "Use the standalone release package or install opencv-python."
+                        ),
+                    }
+                return {
+                    "ok": False,
+                    "status": "no_qr",
+                    "message": (
+                        "The newest screenshot did not contain a readable QR code. "
+                        "Take a clear screenshot of the Wi-Fi Share QR and retry."
+                    ),
+                }
+
+        if not payload.startswith("WIFI:"):
+            return {
+                "ok": False,
+                "status": "not_wifi",
+                "message": "Decoded QR is not a Wi-Fi credential.\nPayload: %s" % payload[:120],
+            }
+
+        return {
+            "ok": True,
+            "status": "decoded",
+            "entry": self.parse_wifi_qr(payload),
+        }
 
     @staticmethod
     def parse_wifi_qr(payload: str) -> dict[str, Any]:
@@ -1215,8 +1464,8 @@ class NetworkCard(BoxLayout):
 
     def _sync(self, *_: Any) -> None:
         self._r.pos, self._r.size = self.pos, self.size
-        self._stripe.rounded_rectangle = (self.x, self.y + dp(8), dp(3),
-                                          self.height - dp(16), dp(2))
+        self._stripe.pos = (self.x, self.y + dp(8))
+        self._stripe.size = (dp(3), max(0.0, self.height - dp(16)))
 
 
 class CredentialCard(ButtonBehavior, BoxLayout):
@@ -1228,29 +1477,40 @@ class CredentialCard(ButtonBehavior, BoxLayout):
         self.height = dp(84)
         self.padding = dp(12)
         self.spacing = dp(4)
-        self._password = data["password"]
+        self._password = str(data.get("password", ""))
         with self.canvas.before:
             self._c = Color(*CARD)
             self._r = RoundedRectangle(radius=[dp(8)])
         self.bind(pos=self._sync, size=self._sync)
 
-        self.add_widget(Label(text=data["ssid"], bold=True, font_size=sp(15),
-                              color=TEXT, halign="left", valign="middle",
-                              size_hint_y=None, height=dp(24), shorten=True,
-                              shorten_from="right"))
-        self.add_widget(Label(text=self._password, font_size=sp(13), color=CYAN,
-                              halign="left", valign="middle", shorten=True,
-                              shorten_from="right"))
-        self.add_widget(Label(text="tap to copy", font_size=sp(9), color=MUTED,
-                              halign="left", valign="middle",
-                              size_hint_y=None, height=dp(16)))
+        ssid_lbl = Label(text=str(data.get("ssid", "<hidden>")), bold=True,
+                         font_size=sp(15), color=TEXT, halign="left",
+                         valign="middle", size_hint_y=None, height=dp(24),
+                         shorten=True, shorten_from="right")
+        ssid_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        self.add_widget(ssid_lbl)
+
+        pw_lbl = Label(text=self._password, font_size=sp(13), color=CYAN,
+                       halign="left", valign="middle", shorten=True,
+                       shorten_from="right")
+        pw_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        self.add_widget(pw_lbl)
+
+        hint_lbl = Label(text="tap to copy", font_size=sp(9), color=MUTED,
+                         halign="left", valign="middle",
+                         size_hint_y=None, height=dp(16))
+        hint_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        self.add_widget(hint_lbl)
 
     def _sync(self, *_: Any) -> None:
         self._r.pos, self._r.size = self.pos, self.size
 
     def on_release(self) -> None:
-        Clipboard.copy(self._password)
-        Toast.push("Key copied to clipboard")
+        try:
+            Clipboard.copy(self._password)
+            Toast.push("Key copied to clipboard")
+        except Exception as exc:  # noqa: BLE001
+            Toast.push("Clipboard unavailable: %s" % str(exc)[:60])
 
 
 class Spinner(Widget):
@@ -1292,7 +1552,7 @@ class Modal(ModalView):
 
     def __init__(self, title: str, body: str, accent: tuple[float, ...] = CYAN,
                  extra: tuple[str, Any] | None = None, **kwargs: Any) -> None:
-        super().__init__(size_hint=(0.88, None), height=dp(270),
+        super().__init__(size_hint=(0.90, None), height=dp(330),
                          auto_dismiss=True, **kwargs)
         self.background_color = (0, 0, 0, 0.72)
         panel = BoxLayout(orientation="vertical", padding=dp(20), spacing=dp(10))
@@ -1309,15 +1569,30 @@ class Modal(ModalView):
                           halign="left", valign="middle")
         title_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
         panel.add_widget(title_lbl)
+
+        body_scroll = ScrollView(do_scroll_x=False, bar_width=dp(2))
         body_lbl = Label(text=body, font_size=sp(12), color=TEXT,
-                         halign="left", valign="top")
-        body_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, w.height)))
-        panel.add_widget(body_lbl)
+                         halign="left", valign="top", size_hint_y=None)
+        body_lbl.bind(
+            width=lambda w, width: setattr(w, "text_size", (width, None)),
+            texture_size=lambda w, ts: setattr(w, "height", max(ts[1], dp(40))),
+        )
+        body_scroll.add_widget(body_lbl)
+        panel.add_widget(body_scroll)
+
         if extra is not None:
             label, callback = extra
             button = NeonButton(text=label, accent=accent,
                                 size_hint_y=None, height=dp(42))
-            button.bind(on_release=lambda *_: (callback(), self.dismiss()))
+
+            def _run_extra(*_: Any) -> None:
+                self.dismiss()
+                try:
+                    callback()
+                except Exception as cb_exc:  # noqa: BLE001
+                    Toast.push("Action failed: %s" % str(cb_exc)[:80])
+
+            button.bind(on_release=_run_extra)
             panel.add_widget(button)
         close = NeonButton(text="DISMISS", accent=MUTED, size_hint_y=None,
                            height=dp(38))
@@ -1340,11 +1615,17 @@ class CapRow(BoxLayout):
         self.add_widget(Label(text="OK" if ok else "--", font_size=sp(10),
                               bold=True, color=tint, size_hint_x=None,
                               width=dp(24), halign="left"))
-        self.add_widget(Label(text=label, font_size=sp(11), color=TEXT,
-                              halign="left", valign="middle",
-                              size_hint_x=None, width=dp(150)))
-        self.add_widget(Label(text="" if ok else hint, font_size=sp(10),
-                              color=MUTED, halign="left", valign="middle"))
+        name_lbl = Label(text=label, font_size=sp(11), color=TEXT,
+                         halign="left", valign="middle",
+                         size_hint_x=None, width=dp(135),
+                         shorten=True, shorten_from="right")
+        name_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        self.add_widget(name_lbl)
+        hint_lbl = Label(text="" if ok else hint, font_size=sp(10),
+                         color=MUTED, halign="left", valign="middle",
+                         shorten=True, shorten_from="right")
+        hint_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        self.add_widget(hint_lbl)
 
 
 class XPTRoot(BoxLayout):
@@ -1357,11 +1638,14 @@ class XPTRoot(BoxLayout):
 
         header = BoxLayout(orientation="vertical", size_hint_y=None,
                            height=dp(88), padding=(dp(20), dp(12)))
-        header.add_widget(Label(text="XPT // WIFI SUITE", bold=True,
-                                font_size=sp(22), color=CYAN,
-                                halign="left", valign="bottom"))
+        brand = Label(text="XPT // WIFI SUITE", bold=True,
+                      font_size=sp(22), color=CYAN,
+                      halign="left", valign="bottom")
+        brand.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        header.add_widget(brand)
         self.status = Label(text="probing hardware...", font_size=sp(11),
                             color=MUTED, halign="left", valign="top")
+        self.status.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
         header.add_widget(self.status)
         self.add_widget(header)
 
@@ -1377,7 +1661,7 @@ class XPTRoot(BoxLayout):
         self.btn_root = NeonButton(text="ROOT DEVICE", accent=LIME)
         self.btn_scan.bind(on_release=lambda *_: self.run_job("scan"))
         self.btn_creds.bind(on_release=lambda *_: self.run_job("creds"))
-        self.btn_qr.bind(on_release=lambda *_: self.decode_latest())
+        self.btn_qr.bind(on_release=lambda *_: self.run_job("qr"))
         self.btn_root.bind(on_release=lambda *_: self.run_job("root"))
         for button in (self.btn_scan, self.btn_creds, self.btn_qr, self.btn_root):
             self.actions.add_widget(button)
@@ -1417,43 +1701,72 @@ class XPTRoot(BoxLayout):
         self.grid.cols = max(1, int(self.width // dp(340)))
 
     def refresh_caps(self) -> None:
-        self.caps.clear_widgets()
-        rows = self.engine.diagnostics()
-        for label, ok, hint in rows:
-            self.caps.add_widget(CapRow(label, ok, hint))
-        self.caps.height = dp(22 * len(rows) + 4)
-        usable = sum(1 for _, ok, _ in rows if ok)
-        self.set_status("%d/%d capabilities ready" % (usable, len(rows)))
+        def _probe() -> None:
+            try:
+                rows = self.engine.diagnostics()
+            except Exception as exc:  # noqa: BLE001
+                rows = [("diagnostics", False, str(exc)[:80])]
+            finally:
+                self.engine._jnius_detach()
+            Clock.schedule_once(lambda dt, r=rows: self._apply_caps(r))
+
+        threading.Thread(target=_probe, daemon=True).start()
+
+    def _apply_caps(self, rows: list[tuple[str, bool, str]]) -> None:
+        try:
+            self.caps.clear_widgets()
+            for label, ok, hint in rows:
+                self.caps.add_widget(CapRow(label, ok, hint))
+            self.caps.height = dp(22 * len(rows) + 4)
+            usable = sum(1 for _, ok, _ in rows if ok)
+            self.set_status("%d/%d capabilities ready" % (usable, len(rows)))
+        except Exception as exc:  # noqa: BLE001
+            self.set_status("diagnostics error: %s" % str(exc)[:60])
 
     def run_job(self, kind: str) -> None:
-        if self._busy:
-            return
-        if kind == "scan":
-            remaining = self.engine.cooldown_remaining()
-            if remaining:
-                Toast.push("Scan cooling down (%ds)" % remaining)
+        try:
+            if self._busy:
                 return
-        self._busy = True
-        for button in (self.btn_scan, self.btn_creds, self.btn_qr, self.btn_root):
-            button.disabled = True
-        self.spinner.opacity = 1
-        self.spinner.start()
-        self.set_status("working...")
-        threading.Thread(target=self._worker, args=(kind,), daemon=True).start()
+            if kind == "scan":
+                remaining = self.engine.cooldown_remaining()
+                if remaining:
+                    Toast.push("Scan cooling down (%ds)" % remaining)
+                    return
+            self._busy = True
+            for button in (self.btn_scan, self.btn_creds, self.btn_qr, self.btn_root):
+                button.disabled = True
+            self.spinner.opacity = 1
+            self.spinner.start()
+            self.set_status("working...")
+            threading.Thread(target=self._worker, args=(kind,), daemon=True).start()
+        except Exception as exc:  # noqa: BLE001
+            self._busy = False
+            for button in (self.btn_scan, self.btn_creds, self.btn_qr, self.btn_root):
+                button.disabled = False
+            self.spinner.stop()
+            self.spinner.opacity = 0
+            self.set_status("error")
+            Modal("Operation failed", str(exc), MAGENTA).open()
 
     def _worker(self, kind: str) -> None:
         try:
             if kind == "scan":
-                payload = self.engine.scan()
+                payload: Any = self.engine.scan()
             elif kind == "creds":
                 payload = self.engine.credentials()
+            elif kind == "qr":
+                payload = self.engine.decode_latest_screenshot()
             else:
                 payload = self.engine.attempt_root()
-            Clock.schedule_once(lambda dt: self._done(kind, payload, None))
+            Clock.schedule_once(lambda dt, p=payload: self._done(kind, p, None))
         except PrivilegeRequired as exc:
-            Clock.schedule_once(lambda dt: self._done(kind, None, (exc, "priv")))
+            err: Exception = exc
+            Clock.schedule_once(lambda dt, e=err: self._done(kind, None, (e, "priv")))
         except Exception as exc:  # noqa: BLE001
-            Clock.schedule_once(lambda dt: self._done(kind, None, (exc, "err")))
+            err = exc
+            Clock.schedule_once(lambda dt, e=err: self._done(kind, None, (e, "err")))
+        finally:
+            self.engine._jnius_detach()
 
     def _done(self, kind: str, payload: Any,
               error: tuple[Exception, str] | None) -> None:
@@ -1463,75 +1776,99 @@ class XPTRoot(BoxLayout):
         self.spinner.stop()
         self.spinner.opacity = 0
 
-        if error is not None:
-            exc, mode = error
-            self.set_status("blocked")
-            if mode == "priv" and IS_WINDOWS:
-                Modal("Elevation needed", str(exc), MAGENTA,
-                      extra=("RESTART AS ADMIN", self._elevate)).open()
-            elif mode == "priv":
-                Modal("Root not available", str(exc), MAGENTA,
-                      extra=("DECODE SCREENSHOT", self.decode_latest)).open()
+        try:
+            if error is not None:
+                exc, mode = error
+                self.set_status("blocked")
+                if mode == "priv" and IS_WINDOWS:
+                    Modal("Elevation needed", str(exc), MAGENTA,
+                          extra=("RESTART AS ADMIN", self._elevate)).open()
+                elif mode == "priv":
+                    Modal("Root not available", str(exc), MAGENTA,
+                          extra=("DECODE SCREENSHOT",
+                                 lambda: self.run_job("qr"))).open()
+                else:
+                    extra_btn = (
+                        ("OPEN LOCATION SETTINGS",
+                         self.engine.open_location_settings)
+                        if IS_ANDROID else None
+                    )
+                    Modal("Operation failed", str(exc), MAGENTA,
+                          extra=extra_btn).open()
+                return
+
+            if kind == "root":
+                if isinstance(payload, dict) and payload.get("ok"):
+                    self.refresh_caps()
+                    self.set_status("root granted")
+                    Toast.push("Root access granted")
+                else:
+                    msg = str((payload or {}).get("message") or "Root attempt failed")
+                    self.set_status("root not available")
+                    Modal("Root access", msg, AMBER).open()
+                return
+
+            if kind == "qr":
+                self._handle_qr_result(payload or {})
+                return
+
+            self.grid.clear_widgets()
+            if kind == "scan":
+                rows = payload or []
+                for row in rows:
+                    self.grid.add_widget(NetworkCard(row))
+                self.count.text = "%d networks" % len(rows)
+                self.set_status("scan complete")
+                Toast.push("%d networks found" % len(rows))
             else:
-                extra_btn = (
-                    ("OPEN LOCATION SETTINGS", self.engine.open_location_settings)
-                    if IS_ANDROID else None
+                rows = payload or []
+                for row in rows:
+                    self.grid.add_widget(CredentialCard(row))
+                self.count.text = "%d saved profiles" % len(rows)
+                self.set_status(
+                    "keys recovered via root" if IS_ANDROID else "keys recovered"
                 )
-                Modal("Operation failed", str(exc), MAGENTA,
-                      extra=extra_btn).open()
+                Toast.push("%d keys recovered" % len(rows))
+        except Exception as exc:  # noqa: BLE001
+            self.set_status("ui error")
+            Modal("Unexpected error", str(exc), MAGENTA).open()
+
+    def _handle_qr_result(self, result: dict[str, Any]) -> None:
+        if result.get("ok"):
+            entry = result.get("entry") or {}
+            self.grid.clear_widgets()
+            self.grid.add_widget(CredentialCard(entry))
+            self.count.text = "1 profile from QR"
+            self.set_status("key decoded from screenshot")
+            Toast.push("Wi-Fi key decoded")
             return
 
-        if kind == "root":
-            if payload.get("ok"):
-                self.refresh_caps()
-                self.set_status("root granted")
-                Toast.push("Root access granted")
-            else:
-                msg = str(payload.get("message") or "Root attempt failed")
-                self.set_status("root not available")
-                Modal("Root access", msg, AMBER).open()
-            return
-
-        self.grid.clear_widgets()
-        if kind == "scan":
-            for row in payload:
-                self.grid.add_widget(NetworkCard(row))
-            self.count.text = "%d networks" % len(payload)
-            self.set_status("scan complete")
-            Toast.push("%d networks found" % len(payload))
+        status = result.get("status", "error")
+        msg = str(result.get("message") or "Could not decode screenshot.")
+        self.set_status("qr decode failed")
+        if status == "permission" and IS_ANDROID:
+            Modal("Permission needed", msg, AMBER,
+                  extra=("GRANT PERMISSIONS", self.engine.request_permissions)).open()
+        elif status == "no_screenshot":
+            Modal("No screenshot", msg, AMBER,
+                  extra=("HOW TO", self.show_qr_flow)).open()
+        elif status == "not_wifi":
+            Modal("Not a Wi-Fi QR", msg, MAGENTA).open()
         else:
-            for row in payload:
-                self.grid.add_widget(CredentialCard(row))
-            self.count.text = "%d saved profiles" % len(payload)
-            self.set_status("keys recovered via root" if IS_ANDROID else "keys recovered")
-            Toast.push("%d keys recovered" % len(payload))
+            Modal("Decode failed", msg, AMBER,
+                  extra=("HOW TO", self.show_qr_flow)).open()
 
     def _elevate(self) -> None:
-        self.engine.elevate()
-        Clock.schedule_once(lambda dt: App.get_running_app().stop(), 0.4)
+        try:
+            self.engine.elevate()
+            app = App.get_running_app()
+            if app is not None:
+                Clock.schedule_once(lambda dt: app.stop(), 0.4)
+        except Exception as exc:  # noqa: BLE001
+            Modal("Elevation failed", str(exc), MAGENTA).open()
 
     def decode_latest(self) -> None:
-        try:
-            path = self.engine.newest_screenshot()
-        except EngineError as exc:
-            Modal("No screenshot", str(exc), AMBER,
-                  extra=("HOW TO", self.show_qr_flow)).open()
-            return
-        payload = self.engine.decode_qr(path)
-        if not payload:
-            Modal("Decode failed",
-                  "OpenCV missing, or the QR was not readable. Install "
-                  "opencv-python, or read the key off the QR by eye.",
-                  MAGENTA).open()
-            return
-        if not payload.startswith("WIFI:"):
-            Modal("Not a Wi-Fi QR", "Payload: %s" % payload[:80], MAGENTA).open()
-            return
-        entry = self.engine.parse_wifi_qr(payload)
-        self.grid.clear_widgets()
-        self.grid.add_widget(CredentialCard(entry))
-        self.count.text = "1 profile from QR"
-        self.set_status("key decoded from screenshot")
+        self.run_job("qr")
 
     def show_qr_flow(self) -> None:
         Modal("Read a key without root",
