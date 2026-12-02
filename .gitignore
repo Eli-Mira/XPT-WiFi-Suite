@@ -5,3 +5,6 @@ dist/
 build/
 *.spec.bak
 bin/
+.buildozer/
+build.log
+
