@@ -393,6 +393,10 @@ class WiFiEngine:
         for binary in ROOT_BINARIES:
             if shutil.which(binary):
                 return binary
+        for path in ("/system/xbin/su", "/system/bin/su", "/sbin/su",
+                     "/system/bin/magisk", "/sbin/magisk"):
+            if os.path.exists(path):
+                return path
         return None
 
     def has_root(self) -> bool:
@@ -458,8 +462,8 @@ class WiFiEngine:
             }
 
         try:
-            rc, out = self._run_quiet([binary, "-c", "id -u"], timeout=15)
-        except Exception as e:
+            rc, out = self._run([binary, "-c", "id -u"], timeout=CRED_TIMEOUT)
+        except EngineError as e:
             return {
                 "ok": False,
                 "status": "error",
@@ -1355,7 +1359,7 @@ class XPTRoot(BoxLayout):
         self.btn_scan.bind(on_release=lambda *_: self.run_job("scan"))
         self.btn_creds.bind(on_release=lambda *_: self.run_job("creds"))
         self.btn_qr.bind(on_release=lambda *_: self.decode_latest())
-        self.btn_root.bind(on_release=lambda *_: self._attempt_root())
+        self.btn_root.bind(on_release=lambda *_: self.run_job("root"))
         for button in (self.btn_scan, self.btn_creds, self.btn_qr, self.btn_root):
             self.actions.add_widget(button)
         self.add_widget(self.actions)
@@ -1420,8 +1424,12 @@ class XPTRoot(BoxLayout):
 
     def _worker(self, kind: str) -> None:
         try:
-            payload = (self.engine.scan() if kind == "scan"
-                       else self.engine.credentials())
+            if kind == "scan":
+                payload = self.engine.scan()
+            elif kind == "creds":
+                payload = self.engine.credentials()
+            else:
+                payload = self.engine.attempt_root()
             Clock.schedule_once(lambda dt: self._done(kind, payload, None))
         except PrivilegeRequired as exc:
             Clock.schedule_once(lambda dt: self._done(kind, None, (exc, "priv")))
@@ -1449,6 +1457,15 @@ class XPTRoot(BoxLayout):
                 Modal("Operation failed", str(exc), MAGENTA,
                       extra=("OPEN LOCATION SETTINGS",
                              self.engine.open_location_settings)).open()
+            return
+
+        if kind == "root":
+            if payload.get("ok"):
+                self.set_status("root granted")
+                Toast.push("Root access granted")
+            else:
+                self.set_status("root not available")
+                Toast.push(str(payload.get("message") or "Root attempt failed"))
             return
 
         self.grid.clear_widgets()

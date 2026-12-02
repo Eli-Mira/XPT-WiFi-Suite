@@ -220,7 +220,7 @@ The Android APK is built with [Buildozer](https://buildozer.readthedocs.io/). A 
 #### 1. Prerequisites
 
 - WSL2 with Ubuntu/Debian (or a native Linux machine)
-- Python 3.9–3.12 in the build environment
+- Python 3.9–3.13 in the build environment
 - Buildozer dependencies (Java JDK, Android SDK/NDK managed by Buildozer, build tools)
 
 Install Buildozer and common dependencies:
