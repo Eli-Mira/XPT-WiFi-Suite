@@ -1,82 +1,337 @@
 # XPT Wi-Fi Suite — Installation Guide
 
-## Windows 10/11 (end user, no git)
+This guide covers installation on **Windows 10/11**, **Linux**, and **Android** (APK and Termux script mode).
 
-1. Download **`XPT-WiFi-Suite-Windows.zip`** from the repo's Releases page (or the one-line download in the release notes).
-2. Right-click the zip → *Extract All*.
-3. Double-click **`run_windows.bat`**.
-   - First run creates a private Python venv and installs `kivy` automatically (needs internet, one time).
-   - The app then launches and asks for UAC elevation when you use the credential-export feature.
-4. Optional: `pip install opencv-python` inside the same venv to enable OpenCV QR decoding (the Windows QR API already works without it).
+---
 
-Requirements: Python 3.9–3.13 on PATH (Kivy has no wheels for 3.14 yet — the launcher picks the newest compatible Python it can find). If no compatible Python is found, install Python 3.12 from python.org and tick *Add to PATH*.
+## Table of Contents
 
-## Windows (from source)
+- [Requirements](#requirements)
+- [Windows 10/11](#windows-1011)
+  - [Option A: Prebuilt ZIP (recommended for end users)](#option-a-prebuilt-zip-recommended-for-end-users)
+  - [Option B: From source with Git](#option-b-from-source-with-git)
+  - [Option C: Manual setup](#option-c-manual-setup)
+- [Linux](#linux)
+- [Android](#android)
+  - [Option A: Install prebuilt APK](#option-a-install-prebuilt-apk)
+  - [Option B: Build APK from source (Buildozer/WSL)](#option-b-build-apk-from-source-buildozerwsl)
+  - [Option C: Run as Termux script](#option-c-run-as-termux-script)
+- [Permissions](#permissions)
+- [Troubleshooting](#troubleshooting)
+- [Project Structure](#project-structure)
+
+---
+
+## Requirements
+
+### Desktop (Windows / Linux)
+
+| Dependency | Required | Notes |
+|---|---|---|
+| Python 3.9–3.13 | Yes | Kivy wheels are not available for Python 3.14 yet. The Windows launcher auto-detects a compatible version. |
+| `kivy` | Yes | UI framework. Installed automatically by `run_windows.bat`. |
+| `opencv-python` | No | Optional, for QR code decoding from screenshots. |
+
+Install desktop dependencies manually:
+
+```bash
+pip install kivy
+# optional
+pip install opencv-python
+```
+
+### Android APK
+
+| Dependency | Required | Notes |
+|---|---|---|
+| `python3`, `kivy`, `pyjnius` | Yes | Declared in `buildozer.spec`; Buildozer handles them. |
+| `opencv` | No | Omit from APK builds — the wheel is large. Decode by eye or use desktop for QR decoding. |
+
+### Android (Termux script mode)
+
+- [Termux](https://termux.dev/) app
+- `termux-api` package and the Termux:API companion app
+- Python and Kivy installed in Termux
+
+---
+
+## Windows 10/11
+
+### Option A: Prebuilt ZIP (recommended for end users)
+
+1. Download **`XPT-WiFi-Suite-Windows.zip`** from the repository [Releases page](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases).
+2. Right-click the ZIP → **Extract All...** → choose a destination folder.
+3. Open the extracted folder and double-click **`run_windows.bat`**.
+
+What the launcher does:
+- Looks for Python 3.13 down to 3.9 via the `py` launcher (Kivy does not ship wheels for Python 3.14 yet).
+- Creates a local `.venv` virtual environment on first run.
+- Installs/upgrades `pip` and installs `kivy`.
+- Launches the app with `.venv\Scripts\python xpt_wifi_suite.py`.
+
+> **Note:** The first run may take a few minutes while dependencies install. Subsequent runs start quickly.
+
+### Option B: From source with Git
 
 ```powershell
-git clone <repo-url>
+git clone https://github.com/Eli-Mira/XPT-WiFi-Suite.git
 cd XPT-WiFi-Suite
-python -m venv .venv
-.venv\Scripts\activate
+.\run_windows.bat
+```
+
+### Option C: Manual setup
+
+```powershell
+git clone https://github.com/Eli-Mira/XPT-WiFi-Suite.git
+cd XPT-WiFi-Suite
+
+# Use a compatible Python version (3.9-3.13)
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+python -m pip install --upgrade pip
 pip install kivy
+# optional: QR decoding
+pip install opencv-python
+
 python xpt_wifi_suite.py
 ```
 
-Optional: `pip install opencv-python` for QR decoding.
-
-## Windows exe (packaging)
+To run the app later, activate the venv and run:
 
 ```powershell
-pip install pyinstaller kivy
-pyinstaller --noconfirm --onedir --windowed --uac-admin --name XPT-WiFi-Suite xpt_wifi_suite.py
+.\.venv\Scripts\Activate.ps1
+python xpt_wifi_suite.py
 ```
 
-`--uac-admin` embeds a manifest that always requests elevation, so `is_admin()` is True and key extraction just works. Use `--onedir`, not `--onefile` — onefile unpacks Kivy's data files to temp on every launch, adding several seconds and a real failure mode on locked-down machines. Ship the whole `dist/XPT-WiFi-Suite/` folder.
+---
 
-## Android APK (buildozer)
+## Linux
 
-Needs Linux or WSL — buildozer does not run on Windows natively.
+1. Install Python 3.9–3.13 and `venv` support using your package manager.
+
+   **Debian/Ubuntu:**
+   ```bash
+   sudo apt update
+   sudo apt install python3 python3-venv python3-pip
+   ```
+
+2. Clone and run:
+
+   ```bash
+   git clone https://github.com/Eli-Mira/XPT-WiFi-Suite.git
+   cd XPT-WiFi-Suite
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install --upgrade pip
+   pip install kivy
+   # optional
+   pip install opencv-python
+   python xpt_wifi_suite.py
+   ```
+
+> **Linux scan backends:** The app uses platform tools such as `iwlist` or `nmcli` where available. Ensure your user has permission to scan Wi-Fi networks (some systems require `sudo` or membership in the `netdev` group).
+
+---
+
+## Android
+
+### Option A: Install prebuilt APK
+
+1. Download the latest `xptwifi-*.apk` from the [Releases page](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases).
+2. Transfer it to your Android device and install it.
+   - You may need to allow installs from unknown sources for your browser/file manager.
+3. Launch **XPT Wi-Fi Suite**.
+4. Grant requested permissions when prompted (location/Wi-Fi scanning; media/images for QR screenshot decoding on Android 13+).
+
+### Option B: Build APK from source (Buildozer/WSL)
+
+The Android APK is built with [Buildozer](https://buildozer.readthedocs.io/). A Linux environment is required; WSL (Ubuntu/Debian) on Windows works well.
+
+#### 1. Prerequisites
+
+- WSL2 with Ubuntu/Debian (or a native Linux machine)
+- Python 3.9–3.12 in the build environment
+- Buildozer dependencies (Java JDK, Android SDK/NDK managed by Buildozer, build tools)
+
+Install Buildozer and common dependencies:
 
 ```bash
+sudo apt update
+sudo apt install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool \
+  pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake \
+  libffi-dev libssl-dev
+
+pip install --upgrade pip
 pip install buildozer cython
+```
+
+> Refer to the [Buildozer installation docs](https://buildozer.readthedocs.io/en/latest/installation.html) for your distro, as Android SDK/NDK requirements can change.
+
+#### 2. Clone the repo
+
+```bash
+git clone https://github.com/Eli-Mira/XPT-WiFi-Suite.git
+cd XPT-WiFi-Suite
+```
+
+#### 3. Build
+
+```bash
 buildozer -v android debug
 ```
 
-A ready-to-use `buildozer.spec` is included in the repo — drop your code into a folder with `buildozer.spec` and run the command above. The APK lands in `bin/`.
+Or use the included helper script (adjust paths as needed for your environment):
 
-Key spec settings (already set):
+```bash
+bash build_apk.sh
+```
+
+The debug APK is produced at:
+
+```
+bin/xptwifi-<version>-arm64-v8a_armeabi-v7a-debug.apk
+```
+
+#### 4. Install on device
+
+```bash
+adb install -r bin/xptwifi-*-debug.apk
+```
+
+#### Buildozer configuration
+
+The key settings in `buildozer.spec`:
 
 ```ini
+[app]
+title = XPT Wi-Fi Suite
+package.name = xptwifi
+package.domain = org.xpt
+source.dir = .
+source.include_exts = py,png,jpg,kv,atlas
+version = 1.0
 requirements = python3,kivy,pyjnius
+orientation = portrait
+fullscreen = 0
 android.permissions = ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,ACCESS_WIFI_STATE,CHANGE_WIFI_STATE,ACCESS_NETWORK_STATE,READ_MEDIA_IMAGES
 android.api = 33
 android.minapi = 24
 android.archs = arm64-v8a,armeabi-v7a
+android.allow_backup = True
+
+[buildozer]
+log_level = 2
 ```
 
-On first launch the APK asks for location permission itself. `READ_MEDIA_IMAGES` lets `newest_screenshot()` see your screenshots on Android 13+ — without it the DECODE SCREENSHOT button reports "No screenshot" and the HOW TO sheet appears. Leave `opencv` out of the APK (huge wheel); decode by eye instead.
+> **Important:** A Buildozer APK **cannot call `termux-api`**. The APK uses the native `pyjnius` backend (`WifiManager.getScanResults()`) for scanning. The Termux-API code path is for running the script inside Termux, not inside the APK.
 
-## Android (Termux script, no APK)
+### Option C: Run as Termux script
 
-```bash
-pkg install python
-pip install kivy
-python xpt_wifi_suite.py
-```
+You can run the Python script directly in [Termux](https://termux.dev/) on Android.
 
-Scan uses `termux-wifi-scaninfo` → `cmd wifi` (Shizuku) → `iwlist` in that order. Install `termux-api` (`pkg install termux-api` + the Termux:API app) for the first backend.
+1. Install **Termux** and **Termux:API** from F-Droid.
+2. In Termux:
 
-## Linux / macOS
+   ```bash
+   pkg update
+   pkg install python termux-api
+   pip install kivy
+   ```
 
-```bash
-pip install kivy
-python xpt_wifi_suite.py
-```
+3. Clone or copy the project into Termux storage:
 
-Linux scans via `nmcli` (install `network-manager` if missing); macOS uses the built-in `airport` utility.
+   ```bash
+   termux-setup-storage
+   git clone https://github.com/Eli-Mira/XPT-WiFi-Suite.git
+   cd XPT-WiFi-Suite
+   python main.py
+   ```
+
+4. Grant Termux location and nearby Wi-Fi permissions when prompted by Android.
+
+> **Termux notes:** In Termux script mode, scanning can use `termux-wifi-scaninfo` and related commands when available. This is different from the APK build, which uses `pyjnius`.
+
+---
+
+## Permissions
+
+| Platform | Permission / Capability | Why |
+|---|---|---|
+| Windows | WLAN access (normal user) | Scan networks and read WLAN profiles. Some profile operations may require admin depending on system policy. |
+| Linux | Wi-Fi scan capability | `iwlist`/`nmcli` may need appropriate group membership or elevated privileges. |
+| Android APK | `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION` | Required by Android for Wi-Fi scan results. |
+| Android APK | `ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`, `ACCESS_NETWORK_STATE` | Read Wi-Fi state and request scans. |
+| Android APK | `READ_MEDIA_IMAGES` | Pick screenshots for QR decoding on Android 13+. |
+| Termux | Location permission + Termux:API | Required for `termux-wifi-scaninfo` and related commands. |
+
+---
 
 ## Troubleshooting
 
-- **Garbage SSIDs on Windows**: the `WLAN_*` struct layouts are ABI-sensitive; `_WLAN_BSS_ENTRY` field order is the first suspect — check it against `wlanapi.h`.
-- **Stale scan results on Windows**: `WlanGetNetworkBssList` returns cached data if `WlanScan` hasn't completed (the 2.5 s settle is intentional — don't remove it).
-- **APK shows "No screenshot"**: grant Photos/media permission (Android 13+ needs `READ_MEDIA_IMAGES`).
+### Windows
+
+- **`Kivy install failed` / no wheel for Python 3.14**  
+  Use Python 3.9–3.13. The launcher (`run_windows.bat`) already tries compatible versions via the `py` launcher. Install a supported Python version from [python.org](https://www.python.org/downloads/).
+
+- **No networks found / stale results**  
+  `WlanGetNetworkBssList` can return cached data if `WlanScan` has not completed. The app includes a 2.5s settle delay — do not remove it to speed things up. Also ensure Wi-Fi is enabled and airplane mode is off.
+
+- **Credentials not shown**  
+  `WlanGetProfile` may require appropriate privileges for some profiles. Try running from an elevated terminal if needed.
+
+- **QR decode fails**  
+  Install `opencv-python`: `pip install opencv-python`. Ensure the screenshot clearly shows the Wi-Fi QR code.
+
+### Linux
+
+- **Scan returns empty / permission denied**  
+  Ensure Wi-Fi is enabled. Some backends require root or network capabilities. Try running with `sudo` for diagnosis, or configure your user/group permissions.
+
+- **Kivy window issues**  
+  Install system dependencies required by Kivy for your distro (SDL2, GStreamer where applicable). See [Kivy Linux install docs](https://kivy.org/doc/stable/gettingstarted/installation.html#install-pip).
+
+### Android APK
+
+- **No networks found**  
+  Grant location permission and ensure device location is turned on. Android requires location to return Wi-Fi scan results. Also confirm Wi-Fi is enabled.
+
+- **"No screenshot" / QR decode unavailable**  
+  Grant Photos/Media permission (`READ_MEDIA_IMAGES` on Android 13+). APK builds intentionally omit OpenCV due to size; QR decoding may be limited depending on build configuration.
+
+- **Buildozer build fails**  
+  Check `build.log`. Common issues: missing JDK/SDK dependencies, incompatible Cython version, or stale `.buildozer` cache. Try `buildozer android clean` and rebuild.
+
+### Termux
+
+- **`termux-wifi-scaninfo` not found**  
+  Install both the `termux-api` package (`pkg install termux-api`) and the Termux:API Android app.
+
+- **Command returns empty/permission error**  
+  Grant Termux location permission in Android settings and enable device location.
+
+---
+
+## Project Structure
+
+```text
+XPT-WiFi-Suite/
+├── .gitignore
+├── INSTALL.md              # This installation guide
+├── LICENSE                 # MIT license
+├── README.md               # Project overview
+├── build_apk.sh            # Helper script for Buildozer APK builds (WSL/Linux)
+├── buildozer.spec          # Buildozer/Android build configuration
+├── dist/                   # Release artifacts (zip/apk) if present
+├── main.py                 # Entry point (launches XPTApp)
+├── packaging-notes.txt     # Packaging/build notes
+├── run_windows.bat         # Windows launcher (creates venv, installs deps, runs)
+└── xpt_wifi_suite.py       # Main application: UI, engine, platform backends
+```
+
+---
+
+## Support
+
+- Repository: [Eli-Mira/XPT-WiFi-Suite](https://github.com/Eli-Mira/XPT-WiFi-Suite)
+- Issues: [GitHub Issues](https://github.com/Eli-Mira/XPT-WiFi-Suite/issues)
