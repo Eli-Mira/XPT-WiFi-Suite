@@ -121,6 +121,39 @@ class EngineTests(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertEqual(res["status"], "unsupported")
 
+    def test_version_parsing_and_comparison(self) -> None:
+        self.assertEqual(self.mod._parse_version("v1.3.0"), (1, 3, 0))
+        self.assertTrue(self.mod._is_newer_version("v1.4.0", "1.3.0"))
+        self.assertTrue(self.mod._is_newer_version("v1.10.0", "1.3.0"))
+        self.assertTrue(self.mod._is_newer_version("v2.0", "1.9.9"))
+        self.assertFalse(self.mod._is_newer_version("v1.3.0", "1.3.0"))
+        self.assertFalse(self.mod._is_newer_version("v1.2.9", "1.3.0"))
+
+    def test_check_for_update_detects_newer_release(self) -> None:
+        fake_release = """
+        {
+          "tag_name": "v9.9.9",
+          "html_url": "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v9.9.9",
+          "body": "Test release notes",
+          "assets": [
+            {"name": "xptwifi-9.9.9-debug.apk", "browser_download_url": "https://example.com/app.apk"},
+            {"name": "XPT-WiFi-Suite-v9.9.9-Windows-x64.zip", "browser_download_url": "https://example.com/win.zip"}
+          ]
+        }
+        """
+        with mock.patch.object(self.engine, "_fetch_text", return_value=fake_release):
+            info = self.engine.check_for_update()
+            self.assertTrue(info["ok"])
+            self.assertTrue(info["available"])
+            self.assertEqual(info["latest"], "v9.9.9")
+            self.assertTrue(info["download_url"].startswith("https://example.com/"))
+
+    def test_check_for_update_handles_offline_gracefully(self) -> None:
+        with mock.patch.object(self.engine, "_fetch_text", side_effect=self.mod.EngineError("offline")):
+            info = self.engine.check_for_update()
+            self.assertFalse(info["ok"])
+            self.assertFalse(info["available"])
+
 
 if __name__ == "__main__":
     unittest.main()

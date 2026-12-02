@@ -31,10 +31,22 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.request
+import webbrowser
+import zipfile
 from collections import deque
 from typing import Any
+
+# --------------------------------------------------------------------------
+# Version & release metadata
+# --------------------------------------------------------------------------
+APP_VERSION = "1.3.0"
+GITHUB_REPO = "Eli-Mira/XPT-WiFi-Suite"
+LATEST_RELEASE_API = "https://api.github.com/repos/%s/releases/latest" % GITHUB_REPO
+RELEASES_URL = "https://github.com/%s/releases/latest" % GITHUB_REPO
 
 # --------------------------------------------------------------------------
 # Platform detection
@@ -47,6 +59,7 @@ IS_LINUX = platform.system() == "Linux" and not IS_ANDROID
 
 SCAN_TIMEOUT = 30
 CRED_TIMEOUT = 20
+UPDATE_TIMEOUT = 20
 ANDROID_SCAN_WINDOW = 120  # seconds
 ANDROID_SCAN_QUOTA = 4     # foreground scans allowed per window
 
@@ -64,6 +77,21 @@ SCREENSHOT_DIRS = (
 )
 
 CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
+DETACHED_PROCESS = 0x00000008 if IS_WINDOWS else 0
+
+
+def _parse_version(tag: str) -> tuple[int, ...]:
+    nums = [int(n) for n in re.findall(r"\d+", str(tag or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _is_newer_version(latest: str, current: str = APP_VERSION) -> bool:
+    a = list(_parse_version(latest))
+    b = list(_parse_version(current))
+    width = max(len(a), len(b))
+    a.extend([0] * (width - len(a)))
+    b.extend([0] * (width - len(b)))
+    return tuple(a) > tuple(b)
 
 
 class EngineError(RuntimeError):
@@ -1270,6 +1298,266 @@ class WiFiEngine:
                          "nopass": "OPEN"}.get(fields.get("T", ""), "WPA2"),
         }
 
+    # -- auto-updater --------------------------------------------------------
+    @classmethod
+    def _android_updater_ok(cls) -> bool:
+        if not cls._jnius_ok():
+            return False
+        try:
+            from jnius import autoclass  # noqa: PLC0415
+            return bool(autoclass("org.xpt.AppUpdater").isAvailable())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _fetch_text(self, url: str) -> str:
+        if self._android_updater_ok():
+            try:
+                from jnius import autoclass  # noqa: PLC0415
+                res = str(autoclass("org.xpt.AppUpdater").fetchText(url) or "")
+                if res.startswith("OK:"):
+                    return res[3:]
+                raise EngineError(res[4:] if res.startswith("ERR:") else "Network request failed.")
+            except EngineError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise EngineError("Android network fetch failed: %s" % exc) from exc
+
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "XPT-WiFi-Suite/%s" % APP_VERSION,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT) as resp:
+                return resp.read().decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001
+            raise EngineError("Update check failed: %s" % exc) from exc
+
+    @staticmethod
+    def _select_release_asset(assets: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if IS_ANDROID:
+            for asset in assets:
+                name = str(asset.get("name") or "")
+                if name.lower().endswith(".apk"):
+                    return asset
+        elif IS_WINDOWS:
+            for asset in assets:
+                name = str(asset.get("name") or "").lower()
+                if "windows" in name and name.endswith(".zip"):
+                    return asset
+            for asset in assets:
+                name = str(asset.get("name") or "").lower()
+                if name.endswith((".exe", ".zip")):
+                    return asset
+        return None
+
+    def check_for_update(self) -> dict[str, Any]:
+        """Query GitHub latest release and compare against APP_VERSION."""
+        try:
+            raw = self._fetch_text(LATEST_RELEASE_API)
+            data = json.loads(raw)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "available": False,
+                "current": APP_VERSION,
+                "message": str(exc),
+            }
+
+        tag = str(data.get("tag_name") or "").strip()
+        release_url = str(data.get("html_url") or RELEASES_URL)
+        notes = str(data.get("body") or "").strip()
+        assets = data.get("assets") if isinstance(data.get("assets"), list) else []
+        asset = self._select_release_asset(assets)
+        download_url = str((asset or {}).get("browser_download_url") or "")
+        asset_name = str((asset or {}).get("name") or "")
+        available = bool(tag) and _is_newer_version(tag, APP_VERSION)
+
+        return {
+            "ok": True,
+            "available": available,
+            "current": APP_VERSION,
+            "latest": tag or APP_VERSION,
+            "asset_name": asset_name,
+            "download_url": download_url,
+            "release_url": release_url,
+            "notes": notes[:600],
+        }
+
+    def open_url(self, url: str) -> None:
+        if not url:
+            return
+        if self._android_updater_ok():
+            try:
+                from jnius import autoclass  # noqa: PLC0415
+                activity = autoclass("org.kivy.android.PythonActivity").mActivity
+                if activity is not None:
+                    app_ctx = activity.getApplicationContext() or activity
+                    autoclass("org.xpt.AppUpdater").openUrl(app_ctx, url)
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            webbrowser.open(url)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def install_update(self, info: dict[str, Any]) -> dict[str, Any]:
+        """Download and install an available update on Android or Windows."""
+        download_url = str(info.get("download_url") or "")
+        release_url = str(info.get("release_url") or RELEASES_URL)
+        fallback = download_url or release_url
+
+        if IS_ANDROID and self._android_updater_ok():
+            if not download_url:
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "message": "No APK asset found on the latest release.",
+                    "fallback_url": release_url,
+                }
+            try:
+                from jnius import autoclass  # noqa: PLC0415
+                activity = autoclass("org.kivy.android.PythonActivity").mActivity
+                if activity is None:
+                    return {
+                        "ok": False,
+                        "status": "error",
+                        "message": "Android activity unavailable.",
+                        "fallback_url": fallback,
+                    }
+                app_ctx = activity.getApplicationContext() or activity
+                res = str(
+                    autoclass("org.xpt.AppUpdater").downloadAndInstallApk(
+                        app_ctx, download_url
+                    ) or ""
+                )
+                if res == "STARTED":
+                    return {
+                        "ok": True,
+                        "status": "installer_launched",
+                        "message": (
+                            "Update downloaded. Tap 'Update' on the Android "
+                            "installer prompt to finish updating."
+                        ),
+                    }
+                if res.startswith("NEED_PERM:"):
+                    return {
+                        "ok": False,
+                        "status": "need_perm",
+                        "message": res[len("NEED_PERM:"):],
+                        "fallback_url": fallback,
+                    }
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "message": res[4:] if res.startswith("ERR:") else "APK update failed.",
+                    "fallback_url": fallback,
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "message": "Android updater error: %s" % exc,
+                    "fallback_url": fallback,
+                }
+
+        if IS_WINDOWS and getattr(sys, "frozen", False) and download_url.lower().endswith(".zip"):
+            return self._install_windows_zip_update(download_url, release_url)
+
+        self.open_url(fallback)
+        return {
+            "ok": True,
+            "status": "opened_browser",
+            "message": "Opened the latest release download in your browser.",
+        }
+
+    def _install_windows_zip_update(
+        self, download_url: str, release_url: str
+    ) -> dict[str, Any]:
+        stage_dir = os.path.join(tempfile.gettempdir(), "xpt_wifi_update")
+        zip_path = os.path.join(stage_dir, "update.zip")
+        extract_dir = os.path.join(stage_dir, "extracted")
+        try:
+            if os.path.isdir(stage_dir):
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            os.makedirs(extract_dir, exist_ok=True)
+
+            req = urllib.request.Request(
+                download_url,
+                headers={"User-Agent": "XPT-WiFi-Suite/%s" % APP_VERSION},
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp, open(zip_path, "wb") as out:
+                shutil.copyfileobj(resp, out, length=65536)
+
+            with zipfile.ZipFile(zip_path) as zf:
+                if zf.testzip() is not None:
+                    raise EngineError("Downloaded Windows update archive is corrupted.")
+                zf.extractall(extract_dir)
+
+            source_app_dir: str | None = None
+            for root_dir, _, files in os.walk(extract_dir):
+                if "XPT-WiFi-Suite.exe" in files:
+                    source_app_dir = root_dir
+                    break
+            if not source_app_dir:
+                raise EngineError("Downloaded archive does not contain XPT-WiFi-Suite.exe.")
+
+            install_dir = os.path.dirname(os.path.abspath(sys.executable))
+            exe_name = os.path.basename(sys.executable)
+            pid = os.getpid()
+            script_path = os.path.join(stage_dir, "apply_update.ps1")
+
+            ps_script = (
+                "$ErrorActionPreference = 'Stop'\n"
+                "for ($i = 0; $i -lt 40; $i++) {\n"
+                "  if (-not (Get-Process -Id %d -ErrorAction SilentlyContinue)) { break }\n"
+                "  Start-Sleep -Milliseconds 300\n"
+                "}\n"
+                "Start-Sleep -Milliseconds 500\n"
+                "Copy-Item -Path '%s\\*' -Destination '%s' -Recurse -Force\n"
+                "Start-Process -FilePath '%s'\n"
+                "Start-Sleep -Seconds 2\n"
+                "Remove-Item -Path '%s' -Recurse -Force -ErrorAction SilentlyContinue\n"
+            ) % (
+                pid,
+                source_app_dir.replace("'", "''"),
+                install_dir.replace("'", "''"),
+                os.path.join(install_dir, exe_name).replace("'", "''"),
+                stage_dir.replace("'", "''"),
+            )
+            with open(script_path, "w", encoding="utf-8") as fh:
+                fh.write(ps_script)
+
+            subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    script_path,
+                ],
+                creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS,
+                close_fds=True,
+            )
+            return {
+                "ok": True,
+                "status": "restarting",
+                "message": "Update downloaded. Restarting XPT Wi-Fi Suite...",
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "status": "error",
+                "message": "Windows update failed: %s" % exc,
+                "fallback_url": download_url or release_url,
+            }
+
 
 # ==========================================================================
 # UI
@@ -1637,12 +1925,24 @@ class XPTRoot(BoxLayout):
         self._busy = False
 
         header = BoxLayout(orientation="vertical", size_hint_y=None,
-                           height=dp(88), padding=(dp(20), dp(12)))
+                           height=dp(92), padding=(dp(20), dp(12)), spacing=dp(4))
+        top_bar = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(8))
         brand = Label(text="XPT // WIFI SUITE", bold=True,
-                      font_size=sp(22), color=CYAN,
-                      halign="left", valign="bottom")
+                      font_size=sp(21), color=CYAN,
+                      halign="left", valign="middle",
+                      shorten=True, shorten_from="right")
         brand.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
-        header.add_widget(brand)
+        top_bar.add_widget(brand)
+        self.btn_update = NeonButton(
+            text="v%s" % APP_VERSION,
+            accent=CYAN,
+            size_hint=(None, None),
+            size=(dp(88), dp(32)),
+        )
+        self.btn_update.font_size = sp(11)
+        self.btn_update.bind(on_release=lambda *_: self.check_updates(silent=False))
+        top_bar.add_widget(self.btn_update)
+        header.add_widget(top_bar)
         self.status = Label(text="probing hardware...", font_size=sp(11),
                             color=MUTED, halign="left", valign="top")
         self.status.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
@@ -1690,9 +1990,11 @@ class XPTRoot(BoxLayout):
 
         self.bind(width=self._relayout)
         self._relayout()
+        self._pending_update: dict[str, Any] | None = None
         Clock.schedule_once(lambda dt: self.refresh_caps(), 0.3)
         if IS_ANDROID:
             Clock.schedule_once(lambda dt: self.engine.request_permissions(), 0.8)
+        Clock.schedule_once(lambda dt: self.check_updates(silent=True), 1.8)
 
     def _relayout(self, *_: Any) -> None:
         wide = self.width >= dp(760)
@@ -1869,6 +2171,130 @@ class XPTRoot(BoxLayout):
 
     def decode_latest(self) -> None:
         self.run_job("qr")
+
+    def check_updates(self, silent: bool = False) -> None:
+        if not silent:
+            Toast.push("Checking for updates...")
+
+        def _worker() -> None:
+            try:
+                info = self.engine.check_for_update()
+            except Exception as exc:  # noqa: BLE001
+                info = {"ok": False, "available": False, "message": str(exc)}
+            finally:
+                self.engine._jnius_detach()
+            Clock.schedule_once(lambda dt, res=info: self._on_update_checked(res, silent))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_checked(self, info: dict[str, Any], silent: bool) -> None:
+        try:
+            if not info.get("ok"):
+                if not silent:
+                    Modal(
+                        "Update check failed",
+                        str(info.get("message") or "Could not reach GitHub."),
+                        AMBER,
+                    ).open()
+                return
+
+            if not info.get("available"):
+                if not silent:
+                    Toast.push("Up to date (v%s)" % APP_VERSION)
+                return
+
+            self._pending_update = info
+            latest = str(info.get("latest") or "")
+            self.btn_update.text = "UPDATE"
+            self.btn_update.accent = LIME
+            notes = str(info.get("notes") or "").strip()
+            body = "New version %s is available (installed: v%s)." % (latest, APP_VERSION)
+            if info.get("asset_name"):
+                body += "\nPackage: %s" % info["asset_name"]
+            if notes:
+                body += "\n\n%s" % notes[:420]
+            Modal(
+                "Update available",
+                body,
+                LIME,
+                extra=("UPDATE NOW", lambda: self.start_update(info)),
+            ).open()
+        except Exception as exc:  # noqa: BLE001
+            if not silent:
+                Modal("Update error", str(exc), MAGENTA).open()
+
+    def start_update(self, info: dict[str, Any]) -> None:
+        if self._busy:
+            Toast.push("Busy — retry once current action finishes")
+            return
+        self._busy = True
+        for button in (self.btn_scan, self.btn_creds, self.btn_qr, self.btn_root, self.btn_update):
+            button.disabled = True
+        self.spinner.opacity = 1
+        self.spinner.start()
+        self.set_status("downloading update...")
+
+        def _worker() -> None:
+            try:
+                res = self.engine.install_update(info)
+            except Exception as exc:  # noqa: BLE001
+                res = {
+                    "ok": False,
+                    "status": "error",
+                    "message": str(exc),
+                    "fallback_url": info.get("download_url") or info.get("release_url"),
+                }
+            finally:
+                self.engine._jnius_detach()
+            Clock.schedule_once(lambda dt, r=res: self._on_update_finished(r, info))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_finished(
+        self, res: dict[str, Any], info: dict[str, Any]
+    ) -> None:
+        self._busy = False
+        for button in (self.btn_scan, self.btn_creds, self.btn_qr, self.btn_root, self.btn_update):
+            button.disabled = False
+        self.spinner.stop()
+        self.spinner.opacity = 0
+
+        try:
+            status = str(res.get("status") or "")
+            msg = str(res.get("message") or "")
+            if res.get("ok"):
+                if status == "restarting":
+                    self.set_status("restarting to apply update...")
+                    Toast.push(msg or "Restarting to apply update...")
+                    app = App.get_running_app()
+                    if app is not None:
+                        Clock.schedule_once(lambda dt: app.stop(), 0.5)
+                elif status == "installer_launched":
+                    self.set_status("confirm Android install prompt")
+                    Toast.push("Tap Update on the Android prompt")
+                else:
+                    self.set_status("update ready")
+                    Toast.push(msg or "Update opened")
+                return
+
+            self.set_status("update paused")
+            if status == "need_perm":
+                Modal(
+                    "Allow app installs",
+                    msg,
+                    AMBER,
+                    extra=("RETRY UPDATE", lambda: self.start_update(info)),
+                ).open()
+            else:
+                fallback = str(res.get("fallback_url") or info.get("release_url") or RELEASES_URL)
+                Modal(
+                    "Update failed",
+                    msg or "Could not apply update automatically.",
+                    MAGENTA,
+                    extra=("OPEN IN BROWSER", lambda: self.engine.open_url(fallback)),
+                ).open()
+        except Exception as exc:  # noqa: BLE001
+            Modal("Update error", str(exc), MAGENTA).open()
 
     def show_qr_flow(self) -> None:
         Modal("Read a key without root",

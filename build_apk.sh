@@ -15,6 +15,12 @@ fi
 cd "$BUILD_DIR"
 source ~/.xptbuildenv/bin/activate
 
+# Workaround upstream p4a + Python 3.14 multi-arch venv overwrite bug (pip 25.3 vs 26.3)
+P4A_BUILD_PY="$BUILD_DIR/.buildozer/android/platform/python-for-android/pythonforandroid/build.py"
+if [ -f "$P4A_BUILD_PY" ]; then
+  sed -i "s/shprint(host_python, '-m', 'venv', 'venv')/shprint(host_python, '-m', 'venv', '--clear', 'venv')/" "$P4A_BUILD_PY"
+fi
+
 ( yes | buildozer -v android debug > build.log 2>&1 ) &
 BPID=$!
 
