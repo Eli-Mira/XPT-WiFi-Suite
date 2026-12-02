@@ -190,11 +190,14 @@ DOT11_BSS_TYPE_ANY = 3
 AUTH_MAP = {1: "OPEN", 2: "WEP", 3: "WPA", 4: "WPA", 5: "WPA",
             6: "WPA2", 7: "WPA2", 8: "WPA3", 9: "WPA3", 10: "WPA3", 11: "OPEN"}
 
-FREQ_TO_CHANNEL = {2412 + 5 * n: n for n in range(14)}
+FREQ_TO_CHANNEL = {2407 + 5 * ch: ch for ch in range(1, 14)}
+FREQ_TO_CHANNEL[2484] = 14
 
 
 def _freq_to_channel(freq: int) -> str:
-    """Map a centre frequency in MHz to a channel label."""
+    """Map a centre frequency in MHz (or kHz from Windows WLAN API) to a channel label."""
+    if freq > 100_000:
+        freq //= 1000
     if freq in FREQ_TO_CHANNEL:
         return str(FREQ_TO_CHANNEL[freq])
     if 5000 <= freq < 5900:
@@ -504,6 +507,11 @@ class WiFiEngine:
     def elevate() -> None:
         if not IS_WINDOWS:
             return
+        if getattr(sys, "frozen", False):
+            ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", sys.executable, "", None, 1
+            )
+            return
         script = os.path.abspath(sys.argv[0])
         ctypes.windll.shell32.ShellExecuteW(
             None, "runas", sys.executable, '"%s"' % script, None, 1
@@ -589,10 +597,13 @@ class WiFiEngine:
             from android.permissions import (  # noqa: PLC0415
                 Permission, request_permissions,
             )
-            request_permissions([
+            perms = [
                 Permission.ACCESS_FINE_LOCATION,
                 Permission.ACCESS_COARSE_LOCATION,
-            ])
+            ]
+            if hasattr(Permission, "READ_MEDIA_IMAGES"):
+                perms.append(Permission.READ_MEDIA_IMAGES)
+            request_permissions(perms)
         except Exception:  # noqa: BLE001
             pass
 
@@ -724,7 +735,7 @@ class WiFiEngine:
                 "bssid": (result.BSSID or "").lower(),
                 "signal": max(0, min(100, 2 * (level + 100))),
                 "security": self._classify(str(result.capabilities)),
-                "channel": str(result.frequency),
+                "channel": _freq_to_channel(int(result.frequency)) or str(result.frequency),
             })
         if not rows:
             raise EngineError("WifiManager returned 0 results (Location off?)")
@@ -992,16 +1003,20 @@ class WiFiEngine:
             import cv2  # noqa: PLC0415 - optional
         except ImportError:
             return None
+        image = cv2.imread(path)
+        if image is None:
+            return None
         detector = cv2.QRCodeDetector()
-        data, _, _ = detector.detectAndDecode(cv2.imread(path))
+        data, _, _ = detector.detectAndDecode(image)
         return data or None
 
     @staticmethod
     def parse_wifi_qr(payload: str) -> dict[str, Any]:
         fields = dict(re.findall(r"([TSPHO]):((?:[^;\\]|\\.)*)", payload))
+        unescape = lambda s: re.sub(r"\\([;:,\"\\])", r"\1", s)
         return {
-            "ssid": fields.get("S", "").replace("\\;", ";"),
-            "password": fields.get("P", "").replace("\\;", ";"),
+            "ssid": unescape(fields.get("S", "")),
+            "password": unescape(fields.get("P", "")),
             "security": {"WPA": "WPA2", "WEP": "WEP",
                          "nopass": "OPEN"}.get(fields.get("T", ""), "WPA2"),
         }
@@ -1289,11 +1304,15 @@ class Modal(ModalView):
         panel.bind(pos=lambda w, *_: self._draw(w),
                    size=lambda w, *_: self._draw(w))
 
-        panel.add_widget(Label(text=title.upper(), bold=True, font_size=sp(14),
-                               color=accent, size_hint_y=None, height=dp(24),
-                               halign="left", valign="middle"))
-        panel.add_widget(Label(text=body, font_size=sp(12), color=TEXT,
-                               halign="left", valign="top"))
+        title_lbl = Label(text=title.upper(), bold=True, font_size=sp(14),
+                          color=accent, size_hint_y=None, height=dp(24),
+                          halign="left", valign="middle")
+        title_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        panel.add_widget(title_lbl)
+        body_lbl = Label(text=body, font_size=sp(12), color=TEXT,
+                         halign="left", valign="top")
+        body_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, w.height)))
+        panel.add_widget(body_lbl)
         if extra is not None:
             label, callback = extra
             button = NeonButton(text=label, accent=accent,
@@ -1454,18 +1473,23 @@ class XPTRoot(BoxLayout):
                 Modal("Root not available", str(exc), MAGENTA,
                       extra=("DECODE SCREENSHOT", self.decode_latest)).open()
             else:
+                extra_btn = (
+                    ("OPEN LOCATION SETTINGS", self.engine.open_location_settings)
+                    if IS_ANDROID else None
+                )
                 Modal("Operation failed", str(exc), MAGENTA,
-                      extra=("OPEN LOCATION SETTINGS",
-                             self.engine.open_location_settings)).open()
+                      extra=extra_btn).open()
             return
 
         if kind == "root":
             if payload.get("ok"):
+                self.refresh_caps()
                 self.set_status("root granted")
                 Toast.push("Root access granted")
             else:
+                msg = str(payload.get("message") or "Root attempt failed")
                 self.set_status("root not available")
-                Toast.push(str(payload.get("message") or "Root attempt failed"))
+                Modal("Root access", msg, AMBER).open()
             return
 
         self.grid.clear_widgets()
@@ -1479,7 +1503,7 @@ class XPTRoot(BoxLayout):
             for row in payload:
                 self.grid.add_widget(CredentialCard(row))
             self.count.text = "%d saved profiles" % len(payload)
-            self.set_status("keys recovered via root")
+            self.set_status("keys recovered via root" if IS_ANDROID else "keys recovered")
             Toast.push("%d keys recovered" % len(payload))
 
     def _elevate(self) -> None:

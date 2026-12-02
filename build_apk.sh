@@ -26,5 +26,11 @@ for i in $(seq 1 60); do
 done
 
 wait "$BPID"
-echo "buildozer exit code: $?"
-ls -la bin/ 2>/dev/null
+BUILD_RC=$?
+echo "buildozer exit code: $BUILD_RC"
+mkdir -p "$REPO_ROOT/bin"
+if ls "$BUILD_DIR"/bin/*.apk >/dev/null 2>&1; then
+  cp -f "$BUILD_DIR"/bin/*.apk "$REPO_ROOT/bin/"
+fi
+ls -la "$REPO_ROOT/bin/" 2>/dev/null
+exit "$BUILD_RC"

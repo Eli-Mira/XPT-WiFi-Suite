@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import ast
+import pathlib
+import sys
+import types
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _load_engine_module() -> types.ModuleType:
+    """Load only the Kivy-free engine section of xpt_wifi_suite.py for headless tests."""
+    source = (REPO_ROOT / "xpt_wifi_suite.py").read_text(encoding="utf-8")
+    marker = "# ==========================================================================\n# UI"
+    engine_src = source.split(marker, 1)[0]
+    mod = types.ModuleType("xpt_engine_only")
+    exec(compile(engine_src, str(REPO_ROOT / "xpt_wifi_suite.py"), "exec"), mod.__dict__)
+    return mod
+
+
+class EngineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = _load_engine_module()
+        cls.engine = cls.mod.WiFiEngine()
+
+    def test_full_files_parse_cleanly(self) -> None:
+        for name in ("main.py", "xpt_wifi_suite.py"):
+            src = (REPO_ROOT / name).read_text(encoding="utf-8")
+            ast.parse(src, filename=name)
+
+    def test_freq_to_channel_mhz_and_khz(self) -> None:
+        fn = self.mod._freq_to_channel
+        self.assertEqual(fn(2412), "1")
+        self.assertEqual(fn(2437), "6")
+        self.assertEqual(fn(2472), "13")
+        self.assertEqual(fn(2484), "14")
+        # Windows WLAN API reports kHz
+        self.assertEqual(fn(2412000), "1")
+        self.assertEqual(fn(5180000), "36")
+        self.assertEqual(fn(5745), "149")
+        self.assertEqual(fn(5955), "1")
+        self.assertEqual(fn(0), "")
+
+    def test_classify_security(self) -> None:
+        classify = self.engine._classify
+        self.assertEqual(classify("[WPA2-PSK-CCMP][RSN-SAE-CCMP]"), "WPA3")
+        self.assertEqual(classify("RSN-PSK"), "WPA2")
+        self.assertEqual(classify("WPA-TKIP"), "WPA")
+        self.assertEqual(classify("WEP"), "WEP")
+        self.assertEqual(classify("ESS"), "OPEN")
+
+    def test_parse_wifi_qr(self) -> None:
+        parsed = self.engine.parse_wifi_qr(r"WIFI:T:WPA;S:My\;Home\:Net;P:s3cr\;et\\pass;;")
+        self.assertEqual(parsed["ssid"], "My;Home:Net")
+        self.assertEqual(parsed["password"], r"s3cr;et\pass")
+        self.assertEqual(parsed["security"], "WPA2")
+
+        open_qr = self.engine.parse_wifi_qr("WIFI:T:nopass;S:GuestNet;P:;;")
+        self.assertEqual(open_qr["ssid"], "GuestNet")
+        self.assertEqual(open_qr["password"], "")
+        self.assertEqual(open_qr["security"], "OPEN")
+
+    def test_decode_qr_missing_file_does_not_crash(self) -> None:
+        self.assertIsNone(self.engine.decode_qr(str(REPO_ROOT / "__does_not_exist__.png")))
+
+    def test_parse_wifi_config_store(self) -> None:
+        xml = """
+        <WifiConfigStoreData>
+          <Network>
+            <string name="SSID">&quot;LabNet&quot;</string>
+            <string name="PreSharedKey">&quot;hunter2&quot;</string>
+          </Network>
+        </WifiConfigStoreData>
+        """
+        rows = self.engine._parse_wifi_config_store(xml)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ssid"], "LabNet")
+        self.assertIn("hunter2", rows[0]["password"])
+
+    def test_parse_supplicant(self) -> None:
+        conf = 'network={\n  ssid="Coffee"\n  psk="latte123"\n}\n'
+        rows = self.engine._parse_supplicant(conf)
+        self.assertEqual(rows, [{"ssid": "Coffee", "password": "latte123", "security": "WPA2"}])
+
+    def test_parse_termux(self) -> None:
+        sample = '[{"ssid":"Office","bssid":"AA:BB:CC:DD:EE:FF","level":-55,"capabilities":"[WPA2-PSK]","frequency":5180}]'
+        rows = self.engine._parse_termux(sample)
+        self.assertEqual(rows[0]["ssid"], "Office")
+        self.assertEqual(rows[0]["bssid"], "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(rows[0]["signal"], 90)
+        self.assertEqual(rows[0]["security"], "WPA2")
+
+    def test_attempt_root_non_android(self) -> None:
+        if not self.mod.IS_ANDROID:
+            res = self.engine.attempt_root()
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "unsupported")
+
+
+if __name__ == "__main__":
+    unittest.main()

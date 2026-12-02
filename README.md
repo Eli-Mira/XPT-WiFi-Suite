@@ -12,40 +12,47 @@ XPT Wi-Fi Suite is a cross-platform Wi-Fi intelligence tool with a shared Kivy U
 
 - **Windows 10/11** — native WLAN API scanning and saved-profile credential extraction.
 - **Linux / macOS** — scan via platform tools (`nmcli`, `airport`).
-- **Android APK** — native scan via `pyjnius` / `WifiManager.getScanResults()`.
+- **Android APK** — native scan via `pyjnius` / `WifiManager.getScanResults()`, plus optional `ROOT DEVICE` access trigger (`su`/`Magisk`) for saved credentials.
 - **Android (Termux script mode)** — scan via `termux-wifi-scaninfo`, `cmd wifi` (Shizuku), or `iwlist` fallbacks.
-
-> **Private repository:** this repo is private. Downloading release assets with `gh` requires `gh auth login` (or a `GH_TOKEN` with repo access).
 
 ## One-line downloads
 
-### Windows (release zip)
+### Windows (prebuilt portable executable `.zip`)
 
 ```powershell
-gh release download v1.0.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-Windows.zip" -D . --clobber
+gh release download v1.1.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-v1.1.0-Windows-x64.zip" -D . --clobber
 ```
 
-After downloading, extract and run:
+Or via direct URL (PowerShell):
 
 ```powershell
-Expand-Archive -Path .\XPT-WiFi-Suite-Windows.zip -DestinationPath .\XPT-WiFi-Suite -Force; cd .\XPT-WiFi-Suite; .\run_windows.bat
+Invoke-WebRequest -Uri "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/download/v1.1.0/XPT-WiFi-Suite-v1.1.0-Windows-x64.zip" -OutFile "XPT-WiFi-Suite-v1.1.0-Windows-x64.zip"
+```
+
+After downloading, extract and launch the compiled executable (no Python installation required):
+
+```powershell
+Expand-Archive -Path .\XPT-WiFi-Suite-v1.1.0-Windows-x64.zip -DestinationPath . -Force
+.\XPT-WiFi-Suite\XPT-WiFi-Suite.exe
 ```
 
 ### Android (APK)
 
 ```powershell
-gh release download v1.0.0 --repo Eli-Mira/XPT-WiFi-Suite -p "xptwifi-1.0-arm64-v8a_armeabi-v7a-debug.apk" -D . --clobber
+gh release download v1.1.0 --repo Eli-Mira/XPT-WiFi-Suite -p "xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk" -D . --clobber
+```
+
+Or via direct URL (PowerShell):
+
+```powershell
+Invoke-WebRequest -Uri "https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/download/v1.1.0/xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk" -OutFile "xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk"
 ```
 
 Install on a connected device with ADB:
 
 ```powershell
-adb install -r .\xptwifi-1.0-arm64-v8a_armeabi-v7a-debug.apk
+adb install -r .\xptwifi-1.1.0-arm64-v8a_armeabi-v7a-debug.apk
 ```
-
-> If you prefer `curl`, authenticate with a GitHub token that has repo access:
-> Windows zip (asset 818917997): `curl -L -H "Authorization: token $env:GITHUB_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/Eli-Mira/XPT-WiFi-Suite/releases/assets/818917997" -o XPT-WiFi-Suite-Windows.zip`
-> Android APK (asset 820294813): `curl -L -H "Authorization: token $env:GITHUB_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/Eli-Mira/XPT-WiFi-Suite/releases/assets/820294813" -o xptwifi-1.0-arm64-v8a_armeabi-v7a-debug.apk`
 
 ## Features
 
@@ -69,13 +76,12 @@ adb install -r .\xptwifi-1.0-arm64-v8a_armeabi-v7a-debug.apk
 
 ### Windows (recommended)
 
-**Option A — one-line download (requires `gh` auth):**
+**Option A — prebuilt portable executable:**
 
 ```powershell
-gh release download v1.0.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-Windows.zip" -D . --clobber
-Expand-Archive -Path .\XPT-WiFi-Suite-Windows.zip -DestinationPath .\XPT-WiFi-Suite -Force
-cd .\XPT-WiFi-Suite
-.\run_windows.bat
+gh release download v1.1.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-v1.1.0-Windows-x64.zip" -D . --clobber
+Expand-Archive -Path .\XPT-WiFi-Suite-v1.1.0-Windows-x64.zip -DestinationPath . -Force
+.\XPT-WiFi-Suite\XPT-WiFi-Suite.exe
 ```
 
 **Option B — from source:**
@@ -116,16 +122,24 @@ python xpt_wifi_suite.py
 
 ### Android
 
-- **APK:** download the prebuilt APK from [Releases](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v1.0.0) or use the one-liner above. Grant location/Wi-Fi permissions on first launch; grant Photos/Media on Android 13+ for screenshot QR decoding.
+- **APK:** download the prebuilt APK from [Releases](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v1.1.0) or use the one-liner above. Grant location/Wi-Fi permissions on first launch; grant Photos/Media on Android 13+ for screenshot QR decoding.
 - **Termux script mode:** install Termux + Termux:API, then run `python main.py` from the repo. See [INSTALL.md](INSTALL.md#option-c-run-as-termux-script).
 
 ## Building
 
 ### Windows executable (PyInstaller)
 
+Run the included build script:
+
 ```powershell
-pip install pyinstaller kivy
-pyinstaller --noconfirm --onedir --windowed --uac-admin --name XPT-WiFi-Suite xpt_wifi_suite.py
+.\build_windows.ps1
+```
+
+Or invoke PyInstaller manually:
+
+```powershell
+pip install pyinstaller kivy opencv-python-headless
+pyinstaller --noconfirm --clean xpt_windows.spec
 ```
 
 Use `--onedir`, not `--onefile`: onefile unpacks Kivy data files to temp on every launch and adds startup cost/failure modes. Ship the whole `dist/XPT-WiFi-Suite/` folder.
@@ -151,16 +165,22 @@ The APK lands in `bin/`. The `READ_MEDIA_IMAGES` permission is required on Andro
 
 ```text
 XPT-WiFi-Suite/
+├── .github/workflows/
+│   └── release.yml         # CI build & GitHub Release workflow (Windows + Android)
 ├── .gitignore
 ├── INSTALL.md              # Detailed installation guide
 ├── LICENSE                 # MIT license
 ├── README.md               # This file
 ├── build_apk.sh            # Buildozer APK helper (WSL/Linux)
+├── build_windows.ps1       # PyInstaller Windows build & zip helper
 ├── buildozer.spec          # Android build configuration
 ├── main.py                 # Android/launcher entry point
 ├── packaging-notes.txt     # Packaging notes
-├── run_windows.bat         # Windows launcher (venv + deps + run)
-└── xpt_wifi_suite.py       # Main app: engine + Kivy UI + platform backends
+├── run_windows.bat         # Windows source launcher (venv + deps + run)
+├── tests/
+│   └── test_engine.py      # Headless unit tests for WiFiEngine
+├── xpt_wifi_suite.py       # Main app: engine + Kivy UI + platform backends
+└── xpt_windows.spec        # PyInstaller spec for Windows --onedir + UAC build
 ```
 
 ## Notes for maintainers
