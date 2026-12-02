@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # Buildozer APK build for XPT Wi-Fi Suite (runs inside WSL Debian)
 set -u
-cd "$(dirname "${BASH_SOURCE[0]}")"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# python-for-android rejects storage dirs with spaces; build from a
+# space-free mirror that is refreshed from this repo on every run.
+BUILD_DIR="$HOME/xpt"
+mkdir -p "$BUILD_DIR"
+cp "$REPO_ROOT/main.py" "$REPO_ROOT/xpt_wifi_suite.py" \
+   "$REPO_ROOT/buildozer.spec" "$BUILD_DIR"/
+cd "$BUILD_DIR"
 source ~/.xptbuildenv/bin/activate
 
 ( yes | buildozer -v android debug > build.log 2>&1 ) &
