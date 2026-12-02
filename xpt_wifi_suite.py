@@ -418,6 +418,75 @@ class WiFiEngine:
             raise EngineError("Root command failed: %s" % out.strip()[:200])
         return out
 
+    def clear_root_cache(self) -> None:
+        """Reset the root detection cache to re-check on next call."""
+        self._root_cache = None
+
+    def attempt_root(self) -> dict[str, Any]:
+        """Attempt to gain root access on Android devices.
+
+        This is safe: it only invokes ``su -c id`` which triggers the
+        device's installed root manager (Magisk/SuperSU/etc.) prompt.
+        It does NOT run exploits, flash partitions, or unlock bootloaders.
+        """
+        if not IS_ANDROID:
+            return {
+                "ok": False,
+                "status": "unsupported",
+                "message": "Automated root is only applicable on Android devices.",
+            }
+
+        binary = self._root_binary()
+        # Also probe common absolute paths on Android
+        if not binary:
+            for p in ("/system/xbin/su", "/system/bin/su", "/sbin/su",
+                      "/system/bin/magisk", "/sbin/magisk"):
+                if os.path.exists(p):
+                    binary = p
+                    break
+
+        if not binary:
+            return {
+                "ok": False,
+                "status": "no_root_manager",
+                "message": (
+                    "No su/Magisk binary found. This device does not appear to be rooted. "
+                    "Rooting requires device-specific steps (bootloader unlock + Magisk patch) "
+                    "and cannot be performed safely or universally by an app. "
+                    "Use the DECODE SCREENSHOT flow to read Wi-Fi keys without root."
+                ),
+            }
+
+        try:
+            rc, out = self._run_quiet([binary, "-c", "id -u"], timeout=15)
+        except Exception as e:
+            return {
+                "ok": False,
+                "status": "error",
+                "message": "Root request failed: %s" % str(e)[:200],
+            }
+
+        self.clear_root_cache()
+        if rc == 0 and "0" in out.strip().split():
+            self._root_cache = True
+            return {
+                "ok": True,
+                "status": "granted",
+                "message": "Root access granted. Root-gated features are now available.",
+            }
+
+        # su exists but permission denied or not granted
+        self._root_cache = False
+        return {
+            "ok": False,
+            "status": "denied",
+            "message": (
+                "Root binary found (%s) but access was not granted. "
+                "If you saw a Magisk/SuperSU prompt, tap Allow and try again. "
+                "If the device is not rooted, use DECODE SCREENSHOT instead."
+            ) % binary,
+        }
+
     @staticmethod
     def is_admin() -> bool:
         if not IS_WINDOWS:
@@ -1282,10 +1351,12 @@ class XPTRoot(BoxLayout):
         self.btn_scan = NeonButton(text="SCAN NETWORKS", accent=CYAN)
         self.btn_creds = NeonButton(text="RETRIEVE KEYS", accent=MAGENTA)
         self.btn_qr = NeonButton(text="DECODE SCREENSHOT", accent=AMBER)
+        self.btn_root = NeonButton(text="ROOT DEVICE", accent=LIME)
         self.btn_scan.bind(on_release=lambda *_: self.run_job("scan"))
         self.btn_creds.bind(on_release=lambda *_: self.run_job("creds"))
         self.btn_qr.bind(on_release=lambda *_: self.decode_latest())
-        for button in (self.btn_scan, self.btn_creds, self.btn_qr):
+        self.btn_root.bind(on_release=lambda *_: self._attempt_root())
+        for button in (self.btn_scan, self.btn_creds, self.btn_qr, self.btn_root):
             self.actions.add_widget(button)
         self.add_widget(self.actions)
 
@@ -1340,7 +1411,7 @@ class XPTRoot(BoxLayout):
                 Toast.push("Scan cooling down (%ds)" % remaining)
                 return
         self._busy = True
-        for button in (self.btn_scan, self.btn_creds, self.btn_qr):
+        for button in (self.btn_scan, self.btn_creds, self.btn_qr, self.btn_root):
             button.disabled = True
         self.spinner.opacity = 1
         self.spinner.start()
@@ -1360,7 +1431,7 @@ class XPTRoot(BoxLayout):
     def _done(self, kind: str, payload: Any,
               error: tuple[Exception, str] | None) -> None:
         self._busy = False
-        for button in (self.btn_scan, self.btn_creds, self.btn_qr):
+        for button in (self.btn_scan, self.btn_creds, self.btn_qr, self.btn_root):
             button.disabled = False
         self.spinner.stop()
         self.spinner.opacity = 0
