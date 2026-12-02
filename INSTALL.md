@@ -1,30 +1,70 @@
 # XPT Wi-Fi Suite — Installation Guide
 
-This guide covers installation on **Windows 10/11**, **Linux**, and **Android** (APK and Termux script mode).
+This guide covers installation on **Windows 10/11**, **Linux**, **macOS**, and **Android** (prebuilt APK, Buildozer build, and Termux script mode).
+
+> **Private repository:** `Eli-Mira/XPT-WiFi-Suite` is private. `gh` download commands require `gh auth login` or a `GH_TOKEN` with repo access.
 
 ---
 
 ## Table of Contents
 
+- [One-line downloads](#one-line-downloads)
 - [Requirements](#requirements)
 - [Windows 10/11](#windows-1011)
-  - [Option A: Prebuilt ZIP (recommended for end users)](#option-a-prebuilt-zip-recommended-for-end-users)
-  - [Option B: From source with Git](#option-b-from-source-with-git)
-  - [Option C: Manual setup](#option-c-manual-setup)
 - [Linux](#linux)
+- [macOS](#macos)
 - [Android](#android)
-  - [Option A: Install prebuilt APK](#option-a-install-prebuilt-apk)
-  - [Option B: Build APK from source (Buildozer/WSL)](#option-b-build-apk-from-source-buildozerwsl)
-  - [Option C: Run as Termux script](#option-c-run-as-termux-script)
 - [Permissions](#permissions)
 - [Troubleshooting](#troubleshooting)
-- [Project Structure](#project-structure)
+- [Project structure](#project-structure)
+
+---
+
+## One-line downloads
+
+### Windows (release zip)
+
+```powershell
+gh release download v1.0.0 --repo Eli-Mira/XPT-WiFi-Suite -p "XPT-WiFi-Suite-Windows.zip" -D . --clobber
+```
+
+Extract and run:
+
+```powershell
+Expand-Archive -Path .\XPT-WiFi-Suite-Windows.zip -DestinationPath .\XPT-WiFi-Suite -Force
+cd .\XPT-WiFi-Suite
+.\run_windows.bat
+```
+
+### Android (APK)
+
+```powershell
+gh release download v1.0.0 --repo Eli-Mira/XPT-WiFi-Suite -p "xptwifi-1.0-arm64-v8a_armeabi-v7a-debug.apk" -D . --clobber
+```
+
+Install to a connected device:
+
+```powershell
+adb install -r .\xptwifi-1.0-arm64-v8a_armeabi-v7a-debug.apk
+```
+
+### Authenticated curl alternative (private repo)
+
+If you do not have `gh`, use the GitHub API with a token that has repo access:
+
+```powershell
+# Windows zip (asset id 818917997)
+curl -L -H "Authorization: token $env:GITHUB_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/Eli-Mira/XPT-WiFi-Suite/releases/assets/818917997" -o XPT-WiFi-Suite-Windows.zip
+
+# Android APK (asset id 820294813)
+curl -L -H "Authorization: token $env:GITHUB_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/Eli-Mira/XPT-WiFi-Suite/releases/assets/820294813" -o xptwifi-1.0-arm64-v8a_armeabi-v7a-debug.apk
+```
 
 ---
 
 ## Requirements
 
-### Desktop (Windows / Linux)
+### Desktop (Windows / Linux / macOS)
 
 | Dependency | Required | Notes |
 |---|---|---|
@@ -32,7 +72,7 @@ This guide covers installation on **Windows 10/11**, **Linux**, and **Android** 
 | `kivy` | Yes | UI framework. Installed automatically by `run_windows.bat`. |
 | `opencv-python` | No | Optional, for QR code decoding from screenshots. |
 
-Install desktop dependencies manually:
+Manual install:
 
 ```bash
 pip install kivy
@@ -59,7 +99,7 @@ pip install opencv-python
 
 ### Option A: Prebuilt ZIP (recommended for end users)
 
-1. Download **`XPT-WiFi-Suite-Windows.zip`** from the repository [Releases page](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases).
+1. Download `XPT-WiFi-Suite-Windows.zip` from the [Releases page](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v1.0.0), or use the one-line `gh` command above.
 2. Right-click the ZIP → **Extract All...** → choose a destination folder.
 3. Open the extracted folder and double-click **`run_windows.bat`**.
 
@@ -69,7 +109,7 @@ What the launcher does:
 - Installs/upgrades `pip` and installs `kivy`.
 - Launches the app with `.venv\Scripts\python xpt_wifi_suite.py`.
 
-> **Note:** The first run may take a few minutes while dependencies install. Subsequent runs start quickly.
+> The first run may take a few minutes while dependencies install. Subsequent runs start quickly.
 
 ### Option B: From source with Git
 
@@ -97,18 +137,29 @@ pip install opencv-python
 python xpt_wifi_suite.py
 ```
 
-To run the app later, activate the venv and run:
+To run later:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 python xpt_wifi_suite.py
 ```
 
+### Building a Windows EXE (PyInstaller)
+
+```powershell
+pip install pyinstaller kivy
+pyinstaller --noconfirm --onedir --windowed --uac-admin --name XPT-WiFi-Suite xpt_wifi_suite.py
+```
+
+- `--uac-admin` embeds a manifest that always requests elevation, so `is_admin()` is true and key extraction works.
+- Use `--onedir`, not `--onefile`; onefile unpacks Kivy data files to temp on every launch and adds startup cost and failure modes on locked-down machines.
+- Ship the whole `dist/XPT-WiFi-Suite/` folder.
+
 ---
 
 ## Linux
 
-1. Install Python 3.9–3.13 and `venv` support using your package manager.
+1. Install Python 3.9–3.13 and `venv` support.
 
    **Debian/Ubuntu:**
    ```bash
@@ -130,7 +181,25 @@ python xpt_wifi_suite.py
    python xpt_wifi_suite.py
    ```
 
-> **Linux scan backends:** The app uses platform tools such as `iwlist` or `nmcli` where available. Ensure your user has permission to scan Wi-Fi networks (some systems require `sudo` or membership in the `netdev` group).
+> **Linux scan backends:** The app uses platform tools such as `nmcli` / `iwlist` where available. Ensure your user has permission to scan Wi-Fi networks (some systems require `sudo` or membership in the `netdev` group).
+
+---
+
+## macOS
+
+```bash
+git clone https://github.com/Eli-Mira/XPT-WiFi-Suite.git
+cd XPT-WiFi-Suite
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install kivy
+# optional
+pip install opencv-python
+python xpt_wifi_suite.py
+```
+
+> macOS scanning uses `airport -s` where available. Apple has moved/changed the `airport` utility across macOS versions; if it is missing, use the appropriate system Wi-Fi tools for your version.
 
 ---
 
@@ -138,7 +207,7 @@ python xpt_wifi_suite.py
 
 ### Option A: Install prebuilt APK
 
-1. Download the latest `xptwifi-*.apk` from the [Releases page](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases).
+1. Download the latest `xptwifi-*.apk` from the [Releases page](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases/tag/v1.0.0), or use the one-line `gh` command above.
 2. Transfer it to your Android device and install it.
    - You may need to allow installs from unknown sources for your browser/file manager.
 3. Launch **XPT Wi-Fi Suite**.
@@ -181,7 +250,7 @@ cd XPT-WiFi-Suite
 buildozer -v android debug
 ```
 
-Or use the included helper script (adjust paths as needed for your environment):
+Or use the included helper script:
 
 ```bash
 bash build_apk.sh
@@ -189,7 +258,7 @@ bash build_apk.sh
 
 The debug APK is produced at:
 
-```
+```text
 bin/xptwifi-<version>-arm64-v8a_armeabi-v7a-debug.apk
 ```
 
@@ -250,7 +319,7 @@ You can run the Python script directly in [Termux](https://termux.dev/) on Andro
 
 4. Grant Termux location and nearby Wi-Fi permissions when prompted by Android.
 
-> **Termux notes:** In Termux script mode, scanning can use `termux-wifi-scaninfo` and related commands when available. This is different from the APK build, which uses `pyjnius`.
+> In Termux script mode, scanning can use `termux-wifi-scaninfo` and related commands when available. This is different from the APK build, which uses `pyjnius`.
 
 ---
 
@@ -258,8 +327,9 @@ You can run the Python script directly in [Termux](https://termux.dev/) on Andro
 
 | Platform | Permission / Capability | Why |
 |---|---|---|
-| Windows | WLAN access (normal user) | Scan networks and read WLAN profiles. Some profile operations may require admin depending on system policy. |
+| Windows | WLAN access (normal user) | Scan networks and read WLAN profiles. Some profile operations may require admin/UAC depending on system policy. |
 | Linux | Wi-Fi scan capability | `iwlist`/`nmcli` may need appropriate group membership or elevated privileges. |
+| macOS | Wi-Fi access / Location (depending on OS version) | Required for Wi-Fi scanning on modern macOS versions. |
 | Android APK | `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION` | Required by Android for Wi-Fi scan results. |
 | Android APK | `ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`, `ACCESS_NETWORK_STATE` | Read Wi-Fi state and request scans. |
 | Android APK | `READ_MEDIA_IMAGES` | Pick screenshots for QR decoding on Android 13+. |
@@ -312,7 +382,7 @@ You can run the Python script directly in [Termux](https://termux.dev/) on Andro
 
 ---
 
-## Project Structure
+## Project structure
 
 ```text
 XPT-WiFi-Suite/
@@ -335,3 +405,4 @@ XPT-WiFi-Suite/
 
 - Repository: [Eli-Mira/XPT-WiFi-Suite](https://github.com/Eli-Mira/XPT-WiFi-Suite)
 - Issues: [GitHub Issues](https://github.com/Eli-Mira/XPT-WiFi-Suite/issues)
+- Releases: [GitHub Releases](https://github.com/Eli-Mira/XPT-WiFi-Suite/releases)
