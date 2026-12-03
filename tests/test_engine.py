@@ -154,6 +154,68 @@ class EngineTests(unittest.TestCase):
             self.assertFalse(info["ok"])
             self.assertFalse(info["available"])
 
+    def test_band_and_signal_quality_helpers(self) -> None:
+        self.assertEqual(self.mod._freq_to_band(2437), "2.4 GHz")
+        self.assertEqual(self.mod._freq_to_band(2437000), "2.4 GHz")
+        self.assertEqual(self.mod._freq_to_band(5180), "5 GHz")
+        self.assertEqual(self.mod._freq_to_band(5955), "6 GHz")
+        self.assertEqual(self.mod._signal_quality_label(85), "Excellent")
+        self.assertEqual(self.mod._signal_quality_label(60), "Good")
+        self.assertEqual(self.mod._signal_quality_label(40), "Fair")
+        self.assertEqual(self.mod._signal_quality_label(20), "Weak")
+
+    def test_local_credential_vault_save_and_reload(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = str(pathlib.Path(tmp) / "keys.json")
+            e1 = self.mod.WiFiEngine(vault_path=vault)
+            self.assertIsNone(e1.lookup_saved_credential("HomeWiFi"))
+            e1.save_local_credential("HomeWiFi", "my-known-pass", "WPA2", source="manual")
+            found = e1.lookup_saved_credential("homewifi")
+            self.assertIsNotNone(found)
+            self.assertEqual(found["password"], "my-known-pass")
+            self.assertEqual(found["source"], "manual")
+            # Reload from disk
+            e2 = self.mod.WiFiEngine(vault_path=vault)
+            reloaded = e2.lookup_saved_credential("HomeWiFi")
+            self.assertIsNotNone(reloaded)
+            self.assertEqual(reloaded["password"], "my-known-pass")
+
+    def test_android_qr_uses_preloaded_class_cache(self) -> None:
+        fake_cls = mock.MagicMock()
+        fake_cls.isAvailable.return_value = True
+        with mock.patch.object(self.mod.WiFiEngine, "_jnius_ok", return_value=True):
+            old_cls = self.mod.WiFiEngine._android_qr_cls
+            try:
+                self.mod.WiFiEngine._android_qr_cls = fake_cls
+                self.assertTrue(self.mod.WiFiEngine._android_qr_ok())
+                fake_cls.isAvailable.assert_called_once()
+            finally:
+                self.mod.WiFiEngine._android_qr_cls = old_cls
+
+    def test_parse_wifi_config_store_encrypted_and_bssid(self) -> None:
+        xml = """
+        <WifiConfigStoreData>
+          <Network>
+            <string name="SSID">&quot;EncNet&quot;</string>
+            <string name="BSSID">AA:BB:CC:DD:EE:11</string>
+            <EncryptedData>abcdef</EncryptedData>
+          </Network>
+        </WifiConfigStoreData>
+        """
+        rows = self.engine._parse_wifi_config_store(xml)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ssid"], "EncNet")
+        self.assertEqual(rows[0]["bssid"], "aa:bb:cc:dd:ee:11")
+        self.assertEqual(rows[0]["status"], "ENCRYPTED")
+
+    def test_root_guide_is_safe_and_informational(self) -> None:
+        with mock.patch.object(self.engine, "has_root", return_value=False):
+            lines = self.engine.root_guide()
+            joined = "\n".join(lines).lower()
+            self.assertIn("never bundles exploits", joined)
+            self.assertIn("decode screenshot", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

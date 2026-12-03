@@ -23,6 +23,8 @@ License: MIT
 
 from __future__ import annotations
 
+import base64
+import binascii
 import ctypes
 import json
 import os
@@ -36,6 +38,7 @@ import threading
 import time
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import deque
 from typing import Any
@@ -43,7 +46,7 @@ from typing import Any
 # --------------------------------------------------------------------------
 # Version & release metadata
 # --------------------------------------------------------------------------
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 GITHUB_REPO = "Eli-Mira/XPT-WiFi-Suite"
 LATEST_RELEASE_API = "https://api.github.com/repos/%s/releases/latest" % GITHUB_REPO
 RELEASES_URL = "https://github.com/%s/releases/latest" % GITHUB_REPO
@@ -222,10 +225,16 @@ FREQ_TO_CHANNEL = {2407 + 5 * ch: ch for ch in range(1, 14)}
 FREQ_TO_CHANNEL[2484] = 14
 
 
+def _freq_to_mhz(freq: int) -> int:
+    """Normalize a frequency in MHz or kHz to MHz."""
+    if freq > 100_000:
+        return freq // 1000
+    return freq
+
+
 def _freq_to_channel(freq: int) -> str:
     """Map a centre frequency in MHz (or kHz from Windows WLAN API) to a channel label."""
-    if freq > 100_000:
-        freq //= 1000
+    freq = _freq_to_mhz(freq)
     if freq in FREQ_TO_CHANNEL:
         return str(FREQ_TO_CHANNEL[freq])
     if 5000 <= freq < 5900:
@@ -233,6 +242,27 @@ def _freq_to_channel(freq: int) -> str:
     if 5955 <= freq <= 7115:
         return str((freq - 5950) // 5)
     return ""
+
+
+def _freq_to_band(freq: int) -> str:
+    mhz = _freq_to_mhz(freq)
+    if 2400 <= mhz <= 2500:
+        return "2.4 GHz"
+    if 5000 <= mhz < 5900:
+        return "5 GHz"
+    if 5925 <= mhz <= 7125:
+        return "6 GHz"
+    return ""
+
+
+def _signal_quality_label(signal: int) -> str:
+    if signal >= 75:
+        return "Excellent"
+    if signal >= 55:
+        return "Good"
+    if signal >= 35:
+        return "Fair"
+    return "Weak"
 
 
 class WlanApi:
@@ -369,12 +399,16 @@ class WlanApi:
                 entry = _WLAN_BSS_ENTRY.from_address(base + i * size)
                 raw = bytes(entry.dot11Ssid.ucSSID[:entry.dot11Ssid.uSSIDLength])
                 ssid = raw.decode("utf-8", "replace")
+                mhz = _freq_to_mhz(int(entry.ulChCenterFrequency))
                 rows.append({
                     "ssid": ssid or "<hidden>",
                     "bssid": ":".join("%02x" % b for b in entry.dot11Bssid),
                     "signal": max(0, min(100, 2 * (entry.lRssi + 100))),
+                    "rssi": int(entry.lRssi),
                     "security": auth.get(ssid, "OPEN"),
-                    "channel": _freq_to_channel(entry.ulChCenterFrequency),
+                    "channel": _freq_to_channel(mhz),
+                    "frequency": mhz,
+                    "band": _freq_to_band(mhz),
                 })
             return rows
         finally:
@@ -387,9 +421,158 @@ class WlanApi:
 class WiFiEngine:
     """OS-aware discovery and credential extraction."""
 
-    def __init__(self) -> None:
+    _android_activity: Any = None
+    _android_qr_cls: Any = None
+    _android_updater_cls: Any = None
+    _android_preloaded: bool = False
+
+    def __init__(self, vault_path: str | None = None) -> None:
         self._root_cache: bool | None = None
         self._scan_stamps: deque[float] = deque(maxlen=ANDROID_SCAN_QUOTA)
+        self._vault_path = vault_path or self._default_vault_path()
+        self._known_creds: dict[str, dict[str, Any]] = {}
+        self._load_local_creds()
+
+    @staticmethod
+    def _default_vault_path() -> str:
+        if IS_WINDOWS:
+            base = os.environ.get("APPDATA") or os.path.expanduser("~")
+            return os.path.join(base, "XPT-WiFi-Suite", "saved_keys.json")
+        if IS_ANDROID:
+            base = os.environ.get("ANDROID_PRIVATE") or os.path.expanduser("~")
+            return os.path.join(base, "xpt_saved_keys.json")
+        return os.path.join(os.path.expanduser("~"), ".xpt_wifi_suite", "saved_keys.json")
+
+    def _load_local_creds(self) -> None:
+        try:
+            if not os.path.isfile(self._vault_path):
+                return
+            with open(self._vault_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                for key, item in raw.items():
+                    if isinstance(item, dict) and item.get("ssid"):
+                        self._known_creds[str(key)] = item
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _persist_local_creds(self) -> None:
+        try:
+            persistable = {
+                k: v for k, v in self._known_creds.items()
+                if v.get("source") in ("qr", "manual")
+            }
+            parent = os.path.dirname(self._vault_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(self._vault_path, "w", encoding="utf-8") as fh:
+                json.dump(persistable, fh, indent=2)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def save_local_credential(
+        self, ssid: str, password: str, security: str = "WPA2", source: str = "manual"
+    ) -> dict[str, Any]:
+        clean_ssid = (ssid or "").strip()
+        if not clean_ssid or clean_ssid == "<hidden>":
+            raise EngineError("Cannot save a password for a hidden or empty SSID.")
+        entry = {
+            "ssid": clean_ssid,
+            "password": password,
+            "security": security or "WPA2",
+            "source": source,
+        }
+        self._known_creds[clean_ssid.lower()] = entry
+        if source in ("qr", "manual"):
+            self._persist_local_creds()
+        return entry
+
+    def remember_credentials(
+        self, entries: list[dict[str, Any]], source: str
+    ) -> None:
+        for item in entries:
+            ssid = str(item.get("ssid") or "").strip()
+            bssid = str(item.get("bssid") or "").strip().lower()
+            pw = str(item.get("password") or "")
+            status = str(item.get("status") or "")
+            if not ssid:
+                continue
+            if status == "ENCRYPTED":
+                rec = {
+                    "ssid": ssid,
+                    "bssid": bssid,
+                    "password": "",
+                    "status": "ENCRYPTED",
+                    "security": str(item.get("security") or "WPA2"),
+                    "source": source,
+                }
+            else:
+                if not pw or pw in ("(no key)", "(enterprise/open)", "(encrypted at rest)"):
+                    continue
+                rec = {
+                    "ssid": ssid,
+                    "bssid": bssid,
+                    "password": pw,
+                    "status": "SAVED",
+                    "security": str(item.get("security") or "WPA2"),
+                    "source": source,
+                }
+            self._known_creds[ssid.lower()] = rec
+            if bssid:
+                self._known_creds["bssid:" + bssid] = rec
+
+    def lookup_saved_credential(
+        self, ssid: str, bssid: str = ""
+    ) -> dict[str, Any] | None:
+        bkey = (bssid or "").strip().lower()
+        if bkey:
+            hit = self._known_creds.get("bssid:" + bkey)
+            if hit is not None:
+                return hit
+        key = (ssid or "").strip().lower()
+        if not key or key == "<hidden>":
+            return None
+        return self._known_creds.get(key)
+
+    @classmethod
+    def preload_android_classes(cls) -> None:
+        """Load custom app Java classes on the main UI thread.
+
+        On Android JNI, FindClass from a native background pthread uses the
+        bootstrap ClassLoader and cannot see org.xpt.* classes unless they are
+        resolved and cached on the main thread first.
+        """
+        if not IS_ANDROID or cls._android_preloaded or not cls._jnius_ok():
+            return
+        cls._android_preloaded = True
+        try:
+            from jnius import autoclass  # noqa: PLC0415
+            cls._android_activity = autoclass("org.kivy.android.PythonActivity").mActivity
+        except Exception:  # noqa: BLE001
+            cls._android_activity = None
+        try:
+            from jnius import autoclass  # noqa: PLC0415
+            cls._android_qr_cls = autoclass("org.xpt.QrDecoder")
+        except Exception:  # noqa: BLE001
+            cls._android_qr_cls = None
+        try:
+            from jnius import autoclass  # noqa: PLC0415
+            cls._android_updater_cls = autoclass("org.xpt.AppUpdater")
+        except Exception:  # noqa: BLE001
+            cls._android_updater_cls = None
+
+    @classmethod
+    def _get_android_activity(cls) -> Any:
+        if cls._android_activity is not None:
+            return cls._android_activity
+        if not cls._jnius_ok():
+            return None
+        try:
+            from jnius import autoclass  # noqa: PLC0415
+            cls._android_activity = autoclass("org.kivy.android.PythonActivity").mActivity
+            return cls._android_activity
+        except Exception:  # noqa: BLE001
+            return None
 
     # -- plumbing ------------------------------------------------------------
     @staticmethod
@@ -423,6 +606,14 @@ class WiFiEngine:
 
     # -- privilege -----------------------------------------------------------
     def _root_binary(self) -> str | None:
+        for path in ("/system/bin/su", "/system/xbin/su", "/sbin/su",
+                     "/debug_ramdisk/su", "/data/adb/magisk/magisk",
+                     "/system/bin/magisk", "/sbin/magisk"):
+            try:
+                if os.path.exists(path):
+                    return path
+            except OSError:
+                continue
         for binary in ROOT_BINARIES:
             try:
                 found = shutil.which(binary)
@@ -430,14 +621,78 @@ class WiFiEngine:
                 found = None
             if found:
                 return found
-        for path in ("/system/xbin/su", "/system/bin/su", "/sbin/su",
-                     "/system/bin/magisk", "/sbin/magisk"):
+        return None
+
+    def root_manager(self) -> str | None:
+        for path, name in (
+            ("/data/adb/magisk", "magisk"),
+            ("/data/adb/ksu", "kernelsu"),
+            ("/data/adb/ap", "apatch"),
+        ):
             try:
-                if os.path.exists(path):
-                    return path
+                if os.path.isdir(path):
+                    return name
             except OSError:
                 continue
-        return None
+        return "su" if self._root_binary() else None
+
+    def _android_prop(self, key: str) -> str:
+        if not IS_ANDROID:
+            return ""
+        try:
+            code, out = self._run(["getprop", key], timeout=3)
+            return out.strip() if code == 0 else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def selinux_mode(self) -> str:
+        if not IS_ANDROID:
+            return "n/a"
+        try:
+            code, out = self._run(["getenforce"], timeout=3)
+            return out.strip() if code == 0 and out.strip() else "unknown"
+        except Exception:  # noqa: BLE001
+            return "unknown"
+
+    def root_guide(self) -> list[str]:
+        """Read-only informational guidance for authorized local root setup."""
+        if self.has_root():
+            mgr = self.root_manager() or "su"
+            return [
+                "Root detected (%s, SELinux: %s)." % (mgr, self.selinux_mode()),
+                "Authorized local saved Wi-Fi key reading is enabled.",
+            ]
+        oem_unlock = {
+            "google": "fastboot flashing unlock",
+            "pixel": "fastboot flashing unlock",
+            "oneplus": "fastboot oem unlock (or fastboot flashing unlock on newer models)",
+            "xiaomi": "Official Mi Unlock Tool -> fastboot oem unlock",
+            "samsung": "OEM Unlock in Developer Options -> Download Mode",
+            "motorola": "Official Motorola unlock portal -> fastboot oem unlock <code>",
+            "sony": "Official Sony unlock portal -> fastboot oem unlock",
+            "nothing": "fastboot flashing unlock",
+            "fairphone": "fastboot flashing unlock",
+        }
+        man = (
+            self._android_prop("ro.product.manufacturer")
+            + " "
+            + self._android_prop("ro.product.brand")
+        ).lower()
+        unlock_step = next(
+            (v for k, v in oem_unlock.items() if k in man),
+            "Follow your device manufacturer's official bootloader unlock guide",
+        )
+        return [
+            "No su/Magisk/KernelSU binary found. This app never bundles exploits or roots devices.",
+            "Without root: use DECODE SCREENSHOT on your own Settings > Wi-Fi > Share QR, or save known keys locally on any network card.",
+            "",
+            "External rooting overview (optional, wipes device data & may void warranty):",
+            "1. Back up all data first.",
+            "2. Settings > About > tap Build number 7x to enable Developer Options.",
+            "3. Enable OEM unlocking + USB debugging.",
+            "4. Bootloader unlock: %s" % unlock_step,
+            "5. Patch your exact build's boot.img externally with Magisk/KernelSU and flash.",
+        ]
 
     def has_root(self, timeout: int = 5) -> bool:
         if self._root_cache is not None:
@@ -467,38 +722,25 @@ class WiFiEngine:
         self._root_cache = None
 
     def attempt_root(self) -> dict[str, Any]:
-        """Attempt to gain root access on Android devices.
+        """Check and request authorized root access on Android devices.
 
-        This is safe: it only invokes ``su -c id`` which triggers the
-        device's installed root manager (Magisk/SuperSU/etc.) prompt.
-        It does NOT run exploits, flash partitions, or unlock bootloaders.
+        Strictly safe: only invokes ``su -c "id -u"`` to trigger the device's
+        already-installed root manager (Magisk/KernelSU/APatch/SuperSU).
+        Never runs exploits, flashes partitions, or unlocks bootloaders.
         """
         if not IS_ANDROID:
             return {
                 "ok": False,
                 "status": "unsupported",
-                "message": "Automated root is only applicable on Android devices.",
+                "message": "Android root check only applies on Android devices.",
             }
 
         binary = self._root_binary()
-        # Also probe common absolute paths on Android
-        if not binary:
-            for p in ("/system/xbin/su", "/system/bin/su", "/sbin/su",
-                      "/system/bin/magisk", "/sbin/magisk"):
-                if os.path.exists(p):
-                    binary = p
-                    break
-
         if not binary:
             return {
                 "ok": False,
                 "status": "no_root_manager",
-                "message": (
-                    "No su/Magisk binary found. This device does not appear to be rooted. "
-                    "Rooting requires device-specific steps (bootloader unlock + Magisk patch) "
-                    "and cannot be performed safely or universally by an app. "
-                    "Use the DECODE SCREENSHOT flow to read Wi-Fi keys without root."
-                ),
+                "message": "\n".join(self.root_guide()),
             }
 
         try:
@@ -513,21 +755,24 @@ class WiFiEngine:
         self.clear_root_cache()
         if rc == 0 and "0" in out.strip().split():
             self._root_cache = True
+            mgr = self.root_manager() or "su"
             return {
                 "ok": True,
                 "status": "granted",
-                "message": "Root access granted. Root-gated features are now available.",
+                "message": (
+                    "Root access granted (%s, SELinux: %s). "
+                    "Authorized local Wi-Fi key retrieval is unlocked."
+                ) % (mgr, self.selinux_mode()),
             }
 
-        # su exists but permission denied or not granted
         self._root_cache = False
         return {
             "ok": False,
             "status": "denied",
             "message": (
                 "Root binary found (%s) but access was not granted. "
-                "If you saw a Magisk/SuperSU prompt, tap Allow and try again. "
-                "If the device is not rooted, use DECODE SCREENSHOT instead."
+                "If you saw a Magisk/KernelSU/SuperSU prompt, tap Allow and try again. "
+                "Otherwise use DECODE SCREENSHOT to read your own shared Wi-Fi QR."
             ) % binary,
         }
 
@@ -616,8 +861,11 @@ class WiFiEngine:
         if not cls._jnius_ok():
             return False
         try:
-            from jnius import autoclass  # noqa: PLC0415
-            decoder = autoclass("org.xpt.QrDecoder")
+            decoder = cls._android_qr_cls
+            if decoder is None:
+                from jnius import autoclass  # noqa: PLC0415
+                decoder = autoclass("org.xpt.QrDecoder")
+                cls._android_qr_cls = decoder
             return bool(decoder.isAvailable())
         except Exception:  # noqa: BLE001
             return False
@@ -665,7 +913,7 @@ class WiFiEngine:
         if self._jnius_ok():
             try:
                 from jnius import autoclass  # noqa: PLC0415
-                activity = autoclass("org.kivy.android.PythonActivity").mActivity
+                activity = self._get_android_activity()
                 if activity is None:
                     return False
                 context = autoclass("android.content.Context")
@@ -727,7 +975,7 @@ class WiFiEngine:
         if self._jnius_ok():
             try:
                 from jnius import autoclass, cast  # noqa: PLC0415
-                activity = autoclass("org.kivy.android.PythonActivity").mActivity
+                activity = self._get_android_activity()
                 if activity is not None:
                     intent_cls = autoclass("android.content.Intent")
                     settings = autoclass("android.provider.Settings")
@@ -742,6 +990,29 @@ class WiFiEngine:
         try:
             self._run(["am", "start", "-a",
                        "android.settings.LOCATION_SOURCE_SETTINGS"], timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def open_wifi_settings(self) -> None:
+        if not IS_ANDROID:
+            return
+        if self._jnius_ok():
+            try:
+                from jnius import autoclass, cast  # noqa: PLC0415
+                activity = self._get_android_activity()
+                if activity is not None:
+                    intent_cls = autoclass("android.content.Intent")
+                    settings = autoclass("android.provider.Settings")
+                    action = cast("java.lang.String", settings.ACTION_WIFI_SETTINGS)
+                    intent = intent_cls(action)
+                    intent.addFlags(intent_cls.FLAG_ACTIVITY_NEW_TASK)
+                    activity.startActivity(intent)
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._run(["am", "start", "-a",
+                       "android.settings.WIFI_SETTINGS"], timeout=10)
         except Exception:  # noqa: BLE001
             pass
 
@@ -837,7 +1108,7 @@ class WiFiEngine:
         rows: list[dict[str, Any]] = []
         try:
             from jnius import autoclass, cast  # noqa: PLC0415
-            activity = autoclass("org.kivy.android.PythonActivity").mActivity
+            activity = self._get_android_activity()
             if activity is None:
                 raise EngineError("Android activity unavailable; retry shortly.")
             context = autoclass("android.content.Context")
@@ -879,12 +1150,16 @@ class WiFiEngine:
                 raw_ssid = getattr(result, "SSID", "") or ""
                 raw_bssid = getattr(result, "BSSID", "") or ""
                 raw_caps = getattr(result, "capabilities", "") or ""
+                mhz = _freq_to_mhz(freq)
                 rows.append({
                     "ssid": str(raw_ssid) or "<hidden>",
                     "bssid": str(raw_bssid).lower(),
                     "signal": max(0, min(100, 2 * (level + 100))),
+                    "rssi": level,
                     "security": self._classify(str(raw_caps)),
-                    "channel": _freq_to_channel(freq) or (str(freq) if freq else ""),
+                    "channel": _freq_to_channel(mhz) or (str(mhz) if mhz else ""),
+                    "frequency": mhz,
+                    "band": _freq_to_band(mhz),
                 })
         except EngineError:
             raise
@@ -1086,20 +1361,79 @@ class WiFiEngine:
         )
 
     @staticmethod
-    def _parse_wifi_config_store(xml: str) -> list[dict[str, Any]]:
-        results = []
+    def _decode_store_value(raw: str) -> str:
+        val = (raw or "").strip().replace("&quot;", '"')
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = val[1:-1]
+        if not val:
+            return ""
+        if re.fullmatch(r"[0-9a-fA-F]{64}", val):
+            return val
+        if re.fullmatch(r"[A-Za-z0-9+/=]{8,}", val) and len(val) % 4 == 0:
+            try:
+                decoded = base64.b64decode(val)
+                if decoded and all(32 <= b < 127 for b in decoded):
+                    return decoded.decode("ascii")
+            except (binascii.Error, ValueError):
+                pass
+        return val
+
+    @classmethod
+    def _parse_wifi_config_store(cls, xml: str) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        try:
+            root = ET.fromstring(xml)
+            for net in root.iter():
+                if net.tag.rsplit("}", 1)[-1] != "Network":
+                    continue
+                fields: dict[str, str] = {}
+                for child in net.iter():
+                    name_attr = child.attrib.get("name")
+                    tag = child.tag.rsplit("}", 1)[-1]
+                    text = (child.text or "").strip()
+                    if name_attr:
+                        fields.setdefault(name_attr, text)
+                    fields.setdefault(tag, text)
+                ssid = cls._decode_store_value(fields.get("SSID", ""))
+                if not ssid:
+                    continue
+                bssid = fields.get("BSSID", "").strip().lower()
+                if fields.get("EncryptedData"):
+                    results.append({
+                        "ssid": ssid,
+                        "bssid": bssid,
+                        "password": "(encrypted at rest)",
+                        "status": "ENCRYPTED",
+                        "security": "WPA2",
+                    })
+                else:
+                    psk = cls._decode_store_value(fields.get("PreSharedKey", ""))
+                    results.append({
+                        "ssid": ssid,
+                        "bssid": bssid,
+                        "password": psk or "(enterprise/open)",
+                        "status": "SAVED" if psk else "SAVED_UNREADABLE",
+                        "security": "WPA2" if psk else "OPEN",
+                    })
+            if results:
+                return results
+        except ET.ParseError:
+            pass
+
         for block in re.findall(r"<Network>(.*?)</Network>", xml, re.DOTALL):
             ssid = re.search(r'<string name="SSID">(.*?)</string>', block, re.DOTALL)
             psk = re.search(r'<string name="PreSharedKey">(.*?)</string>',
                             block, re.DOTALL)
             if not ssid:
                 continue
-            clean = ssid.group(1).strip().strip('"').replace("&quot;", "")
+            clean = cls._decode_store_value(ssid.group(1))
             results.append({
                 "ssid": clean,
-                "password": (psk.group(1).strip().strip('"') if psk
+                "bssid": "",
+                "password": (cls._decode_store_value(psk.group(1)) if psk
                              else "(enterprise/open)"),
-                "security": "WPA2",
+                "status": "SAVED" if psk else "SAVED_UNREADABLE",
+                "security": "WPA2" if psk else "OPEN",
             })
         return results
 
@@ -1185,8 +1519,12 @@ class WiFiEngine:
             return None
         if cls._android_qr_ok():
             try:
-                from jnius import autoclass  # noqa: PLC0415
-                res = autoclass("org.xpt.QrDecoder").decodeFile(path)
+                decoder = cls._android_qr_cls
+                if decoder is None:
+                    from jnius import autoclass  # noqa: PLC0415
+                    decoder = autoclass("org.xpt.QrDecoder")
+                    cls._android_qr_cls = decoder
+                res = decoder.decodeFile(path)
                 if res:
                     return str(res)
             except Exception:  # noqa: BLE001
@@ -1203,6 +1541,15 @@ class WiFiEngine:
             pass
         try:
             from PIL import Image  # noqa: PLC0415
+            import zxingcpp  # noqa: PLC0415
+            with Image.open(path) as img:
+                for item in zxingcpp.read_barcodes(img):
+                    if item.text:
+                        return str(item.text)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from PIL import Image  # noqa: PLC0415
             from pyzbar.pyzbar import decode as zbar_decode  # noqa: PLC0415
             with Image.open(path) as img:
                 for item in zbar_decode(img):
@@ -1210,6 +1557,18 @@ class WiFiEngine:
                         return item.data.decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
+        if shutil.which("zbarimg"):
+            try:
+                proc = subprocess.run(
+                    ["zbarimg", "-q", "--raw", path],
+                    capture_output=True, text=True, timeout=15, check=False,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                out = (proc.stdout or "").strip()
+                if out:
+                    return out
+            except Exception:  # noqa: BLE001
+                pass
         return None
 
     def decode_latest_screenshot(self) -> dict[str, Any]:
@@ -1217,11 +1576,11 @@ class WiFiEngine:
         payload: str | None = None
         if self._android_qr_ok():
             try:
-                from jnius import autoclass  # noqa: PLC0415
-                activity = autoclass("org.kivy.android.PythonActivity").mActivity
-                if activity is not None:
+                activity = self._get_android_activity()
+                decoder = self._android_qr_cls
+                if activity is not None and decoder is not None:
                     app_ctx = activity.getApplicationContext() or activity
-                    res = autoclass("org.xpt.QrDecoder").decodeNewestScreenshot(app_ctx)
+                    res = decoder.decodeNewestScreenshot(app_ctx)
                     text = str(res) if res is not None else ""
                     if text.startswith("OK:"):
                         payload = text[3:]
@@ -1274,28 +1633,63 @@ class WiFiEngine:
                     ),
                 }
 
-        if not payload.startswith("WIFI:"):
+        if not payload.upper().startswith("WIFI:"):
             return {
                 "ok": False,
                 "status": "not_wifi",
                 "message": "Decoded QR is not a Wi-Fi credential.\nPayload: %s" % payload[:120],
             }
 
+        entry = self.parse_wifi_qr(payload)
+        if entry.get("ssid"):
+            try:
+                self.save_local_credential(
+                    entry["ssid"],
+                    entry.get("password", ""),
+                    entry.get("security", "WPA2"),
+                    source="qr",
+                )
+            except EngineError:
+                pass
         return {
             "ok": True,
             "status": "decoded",
-            "entry": self.parse_wifi_qr(payload),
+            "entry": entry,
         }
 
     @staticmethod
     def parse_wifi_qr(payload: str) -> dict[str, Any]:
-        fields = dict(re.findall(r"([TSPHO]):((?:[^;\\]|\\.)*)", payload))
-        unescape = lambda s: re.sub(r"\\([;:,\"\\])", r"\1", s)
+        body = payload[5:] if payload.upper().startswith("WIFI:") else payload
+        fields: dict[str, str] = {}
+        esc = False
+        buf = ""
+        key = ""
+        for ch in body:
+            if esc:
+                buf += ch
+                esc = False
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == ":" and not key:
+                key = buf
+                buf = ""
+            elif ch == ";":
+                if key:
+                    fields[key] = buf
+                key = ""
+                buf = ""
+            else:
+                buf += ch
+        if key:
+            fields[key] = buf
         return {
-            "ssid": unescape(fields.get("S", "")),
-            "password": unescape(fields.get("P", "")),
+            "ssid": fields.get("S", ""),
+            "password": fields.get("P", ""),
             "security": {"WPA": "WPA2", "WEP": "WEP",
                          "nopass": "OPEN"}.get(fields.get("T", ""), "WPA2"),
+            "hidden": fields.get("H", "").lower() == "true",
         }
 
     # -- auto-updater --------------------------------------------------------
@@ -1304,16 +1698,20 @@ class WiFiEngine:
         if not cls._jnius_ok():
             return False
         try:
-            from jnius import autoclass  # noqa: PLC0415
-            return bool(autoclass("org.xpt.AppUpdater").isAvailable())
+            updater = cls._android_updater_cls
+            if updater is None:
+                from jnius import autoclass  # noqa: PLC0415
+                updater = autoclass("org.xpt.AppUpdater")
+                cls._android_updater_cls = updater
+            return bool(updater.isAvailable())
         except Exception:  # noqa: BLE001
             return False
 
     def _fetch_text(self, url: str) -> str:
         if self._android_updater_ok():
             try:
-                from jnius import autoclass  # noqa: PLC0415
-                res = str(autoclass("org.xpt.AppUpdater").fetchText(url) or "")
+                updater = self._android_updater_cls
+                res = str(updater.fetchText(url) or "")
                 if res.startswith("OK:"):
                     return res[3:]
                 raise EngineError(res[4:] if res.startswith("ERR:") else "Network request failed.")
@@ -1391,11 +1789,11 @@ class WiFiEngine:
             return
         if self._android_updater_ok():
             try:
-                from jnius import autoclass  # noqa: PLC0415
-                activity = autoclass("org.kivy.android.PythonActivity").mActivity
-                if activity is not None:
+                activity = self._get_android_activity()
+                updater = self._android_updater_cls
+                if activity is not None and updater is not None:
                     app_ctx = activity.getApplicationContext() or activity
-                    autoclass("org.xpt.AppUpdater").openUrl(app_ctx, url)
+                    updater.openUrl(app_ctx, url)
                     return
             except Exception:  # noqa: BLE001
                 pass
@@ -1419,9 +1817,9 @@ class WiFiEngine:
                     "fallback_url": release_url,
                 }
             try:
-                from jnius import autoclass  # noqa: PLC0415
-                activity = autoclass("org.kivy.android.PythonActivity").mActivity
-                if activity is None:
+                activity = self._get_android_activity()
+                updater = self._android_updater_cls
+                if activity is None or updater is None:
                     return {
                         "ok": False,
                         "status": "error",
@@ -1429,11 +1827,7 @@ class WiFiEngine:
                         "fallback_url": fallback,
                     }
                 app_ctx = activity.getApplicationContext() or activity
-                res = str(
-                    autoclass("org.xpt.AppUpdater").downloadAndInstallApk(
-                        app_ctx, download_url
-                    ) or ""
-                )
+                res = str(updater.downloadAndInstallApk(app_ctx, download_url) or "")
                 if res == "STARTED":
                     return {
                         "ok": True,
@@ -1585,6 +1979,7 @@ from kivy.uix.gridlayout import GridLayout  # noqa: E402
 from kivy.uix.label import Label  # noqa: E402
 from kivy.uix.modalview import ModalView  # noqa: E402
 from kivy.uix.scrollview import ScrollView  # noqa: E402
+from kivy.uix.textinput import TextInput  # noqa: E402
 from kivy.uix.widget import Widget  # noqa: E402
 
 BG = (0.020, 0.027, 0.039, 1)
@@ -1710,16 +2105,24 @@ class Chip(Label):
         self._r.pos, self._r.size = self.pos, self.size
 
 
-class NetworkCard(BoxLayout):
-    """One access point."""
+class NetworkCard(ButtonBehavior, BoxLayout):
+    """One access point, clickable for full diagnostics and saved credential lookup."""
 
-    def __init__(self, data: dict[str, Any], **kwargs: Any) -> None:
+    def __init__(
+        self,
+        data: dict[str, Any],
+        on_select: Any = None,
+        has_saved_key: bool = False,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(orientation="vertical", **kwargs)
+        self.data = data
+        self._on_select = on_select
         self.size_hint_y = None
         self.height = dp(96)
         self.padding = dp(12)
         self.spacing = dp(6)
-        tint = SEC_COLORS.get(data["security"], CYAN)
+        tint = SEC_COLORS.get(data.get("security", "OPEN"), CYAN)
         with self.canvas.before:
             self._c = Color(*CARD)
             self._r = RoundedRectangle(radius=[dp(8)])
@@ -1728,32 +2131,58 @@ class NetworkCard(BoxLayout):
         self.bind(pos=self._sync, size=self._sync)
 
         top = BoxLayout(size_hint_y=None, height=dp(24), spacing=dp(8))
-        ssid = Label(text=data["ssid"], bold=True, font_size=sp(15), color=TEXT,
-                     halign="left", valign="middle", shorten=True,
-                     shorten_from="right")
+        ssid = Label(text=str(data.get("ssid", "<hidden>")), bold=True,
+                     font_size=sp(15), color=TEXT, halign="left",
+                     valign="middle", shorten=True, shorten_from="right")
         ssid.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
         top.add_widget(ssid)
-        top.add_widget(Chip(data["security"], tint))
+        if has_saved_key:
+            top.add_widget(Chip("SAVED", LIME))
+        top.add_widget(Chip(str(data.get("security", "OPEN")), tint))
         self.add_widget(top)
 
-        meta = Label(text="%s   ch %s" % (data["bssid"] or "unknown bssid",
-                                          data["channel"] or "-"),
-                     font_size=sp(11), color=MUTED, halign="left",
-                     valign="middle")
+        ch = data.get("channel") or "-"
+        band = data.get("band") or ""
+        band_txt = (" (%s)" % band) if band else ""
+        meta = Label(
+            text="%s   ch %s%s" % (data.get("bssid") or "unknown bssid", ch, band_txt),
+            font_size=sp(11), color=MUTED, halign="left", valign="middle",
+            shorten=True, shorten_from="right",
+        )
         meta.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
         self.add_widget(meta)
 
+        sig = int(data.get("signal", 0))
+        rssi = data.get("rssi")
+        sig_txt = "%d%% (%d dBm)" % (sig, int(rssi)) if rssi is not None else "%d%%" % sig
         bottom = BoxLayout(size_hint_y=None, height=dp(24), spacing=dp(8))
-        bottom.add_widget(SignalBars(value=data["signal"]))
-        bottom.add_widget(Label(text="%d%%" % data["signal"], font_size=sp(11),
-                                color=tint, size_hint_x=None, width=dp(48),
-                                halign="left", valign="middle"))
+        bottom.add_widget(SignalBars(value=sig))
+        sig_lbl = Label(text=sig_txt, font_size=sp(11), color=tint,
+                        halign="left", valign="middle")
+        sig_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        bottom.add_widget(sig_lbl)
+        hint_lbl = Label(text="tap for details", font_size=sp(9), color=MUTED,
+                         size_hint_x=None, width=dp(86), halign="right",
+                         valign="middle")
+        hint_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        bottom.add_widget(hint_lbl)
         self.add_widget(bottom)
 
     def _sync(self, *_: Any) -> None:
         self._r.pos, self._r.size = self.pos, self.size
         self._stripe.pos = (self.x, self.y + dp(8))
         self._stripe.size = (dp(3), max(0.0, self.height - dp(16)))
+
+    def on_press(self) -> None:
+        self._c.rgba = (0.105, 0.145, 0.190, 1)
+
+    def on_release(self) -> None:
+        self._c.rgba = CARD
+        if self._on_select is not None:
+            try:
+                self._on_select(self.data)
+            except Exception as exc:  # noqa: BLE001
+                Toast.push("Could not open details: %s" % str(exc)[:60])
 
 
 class CredentialCard(ButtonBehavior, BoxLayout):
@@ -1894,6 +2323,225 @@ class Modal(ModalView):
                                      widget.height, dp(10))
 
 
+class SavePasswordModal(ModalView):
+    """Save a known Wi-Fi password locally for a scanned network."""
+
+    def __init__(
+        self,
+        ssid: str,
+        on_save: Any,
+        initial_password: str = "",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(size_hint=(0.90, None), height=dp(290),
+                         auto_dismiss=True, **kwargs)
+        self.background_color = (0, 0, 0, 0.72)
+        panel = BoxLayout(orientation="vertical", padding=dp(20), spacing=dp(10))
+        with panel.canvas.before:
+            Color(*PANEL)
+            self._r = RoundedRectangle(radius=[dp(10)])
+            Color(*LIME[:3], 0.9)
+            self._l = Line(width=dp(1.4), rounded_rectangle=(0, 0, 0, 0, dp(10)))
+        panel.bind(pos=lambda w, *_: self._draw(w),
+                   size=lambda w, *_: self._draw(w))
+
+        title = Label(text="SAVE LOCAL PASSWORD", bold=True, font_size=sp(14),
+                      color=LIME, size_hint_y=None, height=dp(24),
+                      halign="left", valign="middle")
+        title.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        panel.add_widget(title)
+
+        sub = Label(
+            text="Store a password you already know for %s locally on this device." % ssid,
+            font_size=sp(11), color=MUTED, size_hint_y=None, height=dp(36),
+            halign="left", valign="middle",
+        )
+        sub.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        panel.add_widget(sub)
+
+        self.pw_input = TextInput(
+            text=initial_password,
+            hint_text="Enter known Wi-Fi password",
+            multiline=False,
+            size_hint_y=None,
+            height=dp(44),
+            background_color=CARD,
+            foreground_color=TEXT,
+            cursor_color=CYAN,
+            font_size=sp(14),
+            padding=(dp(10), dp(10)),
+        )
+        panel.add_widget(self.pw_input)
+
+        save_btn = NeonButton(text="SAVE PASSWORD", accent=LIME,
+                              size_hint_y=None, height=dp(42))
+
+        def _do_save(*_: Any) -> None:
+            pw = self.pw_input.text.strip()
+            if not pw:
+                Toast.push("Enter a password first")
+                return
+            self.dismiss()
+            try:
+                on_save(pw)
+            except Exception as exc:  # noqa: BLE001
+                Toast.push("Save failed: %s" % str(exc)[:60])
+
+        save_btn.bind(on_release=_do_save)
+        panel.add_widget(save_btn)
+
+        cancel_btn = NeonButton(text="CANCEL", accent=MUTED,
+                                size_hint_y=None, height=dp(38))
+        cancel_btn.bind(on_release=lambda *_: self.dismiss())
+        panel.add_widget(cancel_btn)
+        self.add_widget(panel)
+
+    def _draw(self, widget: Widget) -> None:
+        self._r.pos, self._r.size = widget.pos, widget.size
+        self._l.rounded_rectangle = (widget.x, widget.y, widget.width,
+                                     widget.height, dp(10))
+
+
+class NetworkDetailsModal(ModalView):
+    """Interactive details modal for a scanned Wi-Fi network."""
+
+    def __init__(
+        self,
+        network: dict[str, Any],
+        saved_entry: dict[str, Any] | None,
+        on_decode_qr: Any,
+        on_save_local: Any,
+        on_open_wifi: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        has_pw = bool(saved_entry and saved_entry.get("password"))
+        btn_count = 2 if has_pw else (4 if on_open_wifi is not None else 3)
+        height = dp(245 + btn_count * 46)
+        super().__init__(size_hint=(0.92, None), height=min(height, dp(480)),
+                         auto_dismiss=True, **kwargs)
+        self.background_color = (0, 0, 0, 0.72)
+
+        sec = str(network.get("security") or "OPEN")
+        accent = SEC_COLORS.get(sec, CYAN)
+        ssid = str(network.get("ssid") or "<hidden>")
+        bssid = str(network.get("bssid") or "unknown")
+        sig = int(network.get("signal", 0))
+        rssi = network.get("rssi")
+        if rssi is None:
+            rssi = int(sig / 2 - 100)
+        quality = _signal_quality_label(sig)
+        channel = str(network.get("channel") or "-")
+        freq = int(network.get("frequency") or 0)
+        band = str(network.get("band") or _freq_to_band(freq))
+        chan_line = "Channel %s" % channel
+        if freq:
+            chan_line += " (%d MHz%s)" % (freq, (", %s" % band) if band else "")
+        elif band:
+            chan_line += " (%s)" % band
+
+        source_labels = {
+            "qr": "QR decoded",
+            "manual": "Saved locally",
+            "windows": "Windows WLAN profile",
+            "root": "Authorized root store",
+            "linux": "NetworkManager profile",
+        }
+
+        if has_pw and saved_entry is not None:
+            pw = str(saved_entry["password"])
+            src = source_labels.get(str(saved_entry.get("source") or ""), "Saved on device")
+            cred_block = "Saved password (%s):\n%s" % (src, pw)
+        elif saved_entry is not None and saved_entry.get("status") == "ENCRYPTED":
+            pw = ""
+            cred_block = (
+                "Saved password:\nEncrypted at rest by Android Keystore.\n"
+                "Use DECODE QR SCREENSHOT on your Settings > Wi-Fi > Share QR, "
+                "or save the known password locally below."
+            )
+        else:
+            pw = ""
+            cred_block = (
+                "Saved password:\nNot saved on this device.\n"
+                "Decode your own shared Wi-Fi QR screenshot or save a known "
+                "password locally below."
+            )
+
+        body = (
+            "BSSID: %s\n"
+            "Security: %s\n"
+            "Signal: %d%% (%d dBm — %s)\n"
+            "Radio: %s\n\n"
+            "%s"
+        ) % (bssid, sec, sig, int(rssi), quality, chan_line, cred_block)
+
+        panel = BoxLayout(orientation="vertical", padding=dp(20), spacing=dp(8))
+        with panel.canvas.before:
+            Color(*PANEL)
+            self._r = RoundedRectangle(radius=[dp(10)])
+            Color(*accent[:3], 0.9)
+            self._l = Line(width=dp(1.4), rounded_rectangle=(0, 0, 0, 0, dp(10)))
+        panel.bind(pos=lambda w, *_: self._draw(w),
+                   size=lambda w, *_: self._draw(w))
+
+        title_lbl = Label(text=ssid, bold=True, font_size=sp(16), color=accent,
+                          size_hint_y=None, height=dp(26), halign="left",
+                          valign="middle", shorten=True, shorten_from="right")
+        title_lbl.bind(size=lambda w, *_: setattr(w, "text_size", (w.width, None)))
+        panel.add_widget(title_lbl)
+
+        body_scroll = ScrollView(do_scroll_x=False, bar_width=dp(2))
+        body_lbl = Label(text=body, font_size=sp(12), color=TEXT,
+                         halign="left", valign="top", size_hint_y=None)
+        body_lbl.bind(
+            width=lambda w, width: setattr(w, "text_size", (width, None)),
+            texture_size=lambda w, ts: setattr(w, "height", max(ts[1], dp(40))),
+        )
+        body_scroll.add_widget(body_lbl)
+        panel.add_widget(body_scroll)
+
+        def _safe_btn(label: str, color: tuple[float, ...], fn: Any) -> NeonButton:
+            b = NeonButton(text=label, accent=color, size_hint_y=None, height=dp(40))
+
+            def _run(*_: Any) -> None:
+                self.dismiss()
+                try:
+                    fn()
+                except Exception as cb_exc:  # noqa: BLE001
+                    Toast.push("Action failed: %s" % str(cb_exc)[:70])
+
+            b.bind(on_release=_run)
+            return b
+
+        if has_pw:
+            def _copy_pw() -> None:
+                try:
+                    Clipboard.copy(pw)
+                    Toast.push("Password copied to clipboard")
+                except Exception as exc:  # noqa: BLE001
+                    Toast.push("Clipboard unavailable: %s" % str(exc)[:60])
+
+            panel.add_widget(_safe_btn("COPY PASSWORD", LIME, _copy_pw))
+            if ssid != "<hidden>":
+                panel.add_widget(_safe_btn("UPDATE LOCAL PASSWORD", CYAN, on_save_local))
+        else:
+            panel.add_widget(_safe_btn("DECODE QR SCREENSHOT", AMBER, on_decode_qr))
+            if ssid != "<hidden>":
+                panel.add_widget(_safe_btn("SAVE PASSWORD LOCALLY", LIME, on_save_local))
+            if on_open_wifi is not None:
+                panel.add_widget(_safe_btn("OPEN WI-FI SETTINGS", CYAN, on_open_wifi))
+
+        close = NeonButton(text="DISMISS", accent=MUTED, size_hint_y=None,
+                           height=dp(38))
+        close.bind(on_release=lambda *_: self.dismiss())
+        panel.add_widget(close)
+        self.add_widget(panel)
+
+    def _draw(self, widget: Widget) -> None:
+        self._r.pos, self._r.size = widget.pos, widget.size
+        self._l.rounded_rectangle = (widget.x, widget.y, widget.width,
+                                     widget.height, dp(10))
+
+
 class CapRow(BoxLayout):
     """Capability probe row."""
 
@@ -1991,6 +2639,11 @@ class XPTRoot(BoxLayout):
         self.bind(width=self._relayout)
         self._relayout()
         self._pending_update: dict[str, Any] | None = None
+        self._last_scan_rows: list[dict[str, Any]] = []
+        if IS_ANDROID:
+            # Must run on the main thread so Android's PathClassLoader resolves
+            # org.xpt.QrDecoder and org.xpt.AppUpdater before worker threads start.
+            self.engine.preload_android_classes()
         Clock.schedule_once(lambda dt: self.refresh_caps(), 0.3)
         if IS_ANDROID:
             Clock.schedule_once(lambda dt: self.engine.request_permissions(), 0.8)
@@ -2117,13 +2770,15 @@ class XPTRoot(BoxLayout):
             self.grid.clear_widgets()
             if kind == "scan":
                 rows = payload or []
-                for row in rows:
-                    self.grid.add_widget(NetworkCard(row))
+                self._last_scan_rows = rows
+                self._render_scan_cards(rows)
                 self.count.text = "%d networks" % len(rows)
-                self.set_status("scan complete")
+                self.set_status("scan complete — tap a network for details")
                 Toast.push("%d networks found" % len(rows))
             else:
                 rows = payload or []
+                src = "root" if IS_ANDROID else ("windows" if IS_WINDOWS else "linux")
+                self.engine.remember_credentials(rows, source=src)
                 for row in rows:
                     self.grid.add_widget(CredentialCard(row))
                 self.count.text = "%d saved profiles" % len(rows)
@@ -2134,6 +2789,50 @@ class XPTRoot(BoxLayout):
         except Exception as exc:  # noqa: BLE001
             self.set_status("ui error")
             Modal("Unexpected error", str(exc), MAGENTA).open()
+
+    def _render_scan_cards(self, rows: list[dict[str, Any]]) -> None:
+        self.grid.clear_widgets()
+        for row in rows:
+            saved = self.engine.lookup_saved_credential(
+                str(row.get("ssid") or ""),
+                bssid=str(row.get("bssid") or ""),
+            )
+            self.grid.add_widget(
+                NetworkCard(
+                    row,
+                    on_select=self.show_network_details,
+                    has_saved_key=bool(saved and saved.get("password")),
+                )
+            )
+
+    def show_network_details(self, network: dict[str, Any]) -> None:
+        ssid = str(network.get("ssid") or "<hidden>")
+        bssid = str(network.get("bssid") or "")
+        saved = self.engine.lookup_saved_credential(ssid, bssid=bssid)
+
+        def _open_save_modal() -> None:
+            initial = str((saved or {}).get("password") or "")
+
+            def _save(pw: str) -> None:
+                self.engine.save_local_credential(
+                    ssid,
+                    pw,
+                    security=str(network.get("security") or "WPA2"),
+                    source="manual",
+                )
+                Toast.push("Saved password locally for %s" % ssid)
+                if self._last_scan_rows:
+                    self._render_scan_cards(self._last_scan_rows)
+
+            SavePasswordModal(ssid, on_save=_save, initial_password=initial).open()
+
+        NetworkDetailsModal(
+            network=network,
+            saved_entry=saved,
+            on_decode_qr=lambda: self.run_job("qr"),
+            on_save_local=_open_save_modal,
+            on_open_wifi=(self.engine.open_wifi_settings if IS_ANDROID else None),
+        ).open()
 
     def _handle_qr_result(self, result: dict[str, Any]) -> None:
         if result.get("ok"):
